@@ -90,7 +90,7 @@ pacgrab recipe [p ...]    look inside recipes: one line each, or print full PKGB
 pacgrab build <name ...>  build and install one or more managed packages
 pacgrab check             show which GitHub packages have updates
 pacgrab sync [name ...]   install recipe desktops+icons directly, no rebuild
-pacgrab refresh <name>    regenerate recipe from its URL with current code
+pacgrab refresh [name]    regenerate a recipe from its URL; no name = timer-style update
 pacgrab new <name> O/R    scaffold a recipe by hand from GitHub owner/repo
 pacgrab fix-conflicts     delete unowned files that would block pacgrab package installs
 pacgrab prune [--yes]     delete recipes for apps that are not installed
@@ -112,7 +112,13 @@ timer that checks GitHub, rebuilds what's outdated and publishes it to the
 local `[pacgrab]` repo (a timer session has no sudo, so it prints the
 `sudo pacman -U ...` line for you to run instead), and updates the pacgrab
 scripts themselves to the latest version from this repo. Logs land in
-`~/.local/share/pacgrab/update.log`. To opt out:
+`~/.local/share/pacgrab/update.log`. To run the same update by hand:
+
+```sh
+pacgrab refresh   # no name: self-update + bump/rebuild everything, build-only
+```
+
+To opt out:
 
 ```sh
 systemctl --user disable --now pacgrab-update.timer

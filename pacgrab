@@ -1814,8 +1814,15 @@ cmd_prune() { # remove recipe dirs for packages that are not installed
   echo "pruned ${#dead[@]}."
 }
 
-cmd_refresh() { # refresh <name>: regenerate its PKGBUILD from the original URL with current code
-  [ $# -eq 1 ] || die "usage: $0 refresh <name>"
+cmd_refresh() { # refresh [name]: regenerate a recipe from its URL; no name = run the timer's update routine
+  # bare `pacgrab refresh` is the manual equivalent of the timer's nightly run:
+  # self-update the scripts, then bump+rebuild every outdated recipe. Share the
+  # helper with `timer-run` so the two can never drift apart.
+  if [ $# -eq 0 ]; then
+    cmd_update_routine
+    return $?
+  fi
+  [ $# -eq 1 ] || die "usage: $0 refresh [name]"
   local d="$BASE/$1"
   [ -f "$d/PKGBUILD" ] || die "no PKGBUILD in $d"
   local u
@@ -2132,6 +2139,18 @@ cmd_self_update() { # fetch latest pacgrab + TUI into $BASE (best-effort: never 
   return 0 # best-effort: recipe updates must still run when offline
 }
 
+# The timer's update routine, factored out so `timer-run` and a bare
+# `pacgrab refresh` do exactly the same thing: refresh the pacgrab scripts,
+# then bump+rebuild every outdated GitHub recipe. No TTY in a systemd oneshot
+# (and a manual refresh should behave identically), so no sudo: builds publish
+# to the [pacgrab] repo and print the install command instead of dying on
+# `sudo pacman -U`.
+cmd_update_routine() {
+  export PACGRAB_BUILD_ONLY=1
+  cmd_self_update
+  cmd_update_all
+}
+
 cmd_timer_install() { # install systemd user timer for daily autoupdates
   local unitdir="$HOME/.config/systemd/user"
   mkdir -p "$unitdir" "$HOME/.local/share/pacgrab"
@@ -2239,7 +2258,7 @@ cmd_help() {
     "recipe [p ...]|look inside recipes: one line each, or print full PKGBUILD(s)"
     "build <name ...>|build and install one or more managed packages"
     "sync [name ...]|install recipe desktops+icons directly, no rebuild"
-    "refresh <name>|regenerate recipe from its URL with current code"
+    "refresh [name]|regenerate a recipe from its URL; no name = run the timer's update"
     "fix-conflicts|delete unowned files that would block pacgrab package installs"
     "prune [--yes]|delete recipes for apps that are not installed"
     "check|show which GitHub packages have updates"
@@ -2268,10 +2287,7 @@ case "${1:-help}" in
   fix-conflicts) cmd_fix_conflicts ;;
   prune) shift; cmd_prune "$@" ;;
   timer-run) # internal: what pacgrab-update.service executes
-    # no TTY in a systemd --user oneshot, so no sudo: bump+build and report
-    # the install command instead of dying on `sudo pacman -U`
-    export PACGRAB_BUILD_ONLY=1
-    cmd_self_update; cmd_update_all ;;
+    cmd_update_routine ;;
   check) cmd_check ;;
   new) shift; cmd_new "$@" ;;
   clean) cmd_clean ;;
