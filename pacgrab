@@ -1229,7 +1229,10 @@ cmd_add() {
     aurl="$url"
     asset="${aurl%%\?*}"; asset="${asset##*/}"
     [ -n "$asset" ] || die "cannot derive filename from URL"
-    ver=$(printf '%s' "$url" | grep -oP '\d+\.\d+(\.\d+){0,3}' | head -1 || true)
+    # version from the path only: a host like cdn.2.0.example.com or
+    # 127.0.0.1 must not become pkgver
+    local vpath="$url"; vpath="${vpath%%\?*}"; vpath="${vpath#*://}"; vpath="${vpath#*/}"
+    ver=$(printf '%s' "$vpath" | grep -oP '\d+\.\d+(\.\d+){0,3}' | head -1 || true)
     [ -n "$ver" ] || { ver="1.0.0"; echo "warn: no version in URL, using $ver (edit PKGBUILD)"; }
     srcurl="$url" # pinned: generic hosts rarely keep a stable versioned pattern
   else
@@ -1252,7 +1255,8 @@ cmd_add() {
     effbase=$(printf '%b' "${effbase//%/\\x}") # decode %20 etc.
     if [[ "$effbase" =~ \.(tar\.gz|tgz|tar\.xz|tar\.zst|tar\.bz2|zip|deb|AppImage|rpm)$ ]]; then
       asset=$(sanitize_asset "$effbase")
-      ver=$(printf '%s' "$eff" | grep -oP '\d+\.\d+(\.\d+){0,3}' | head -1 || true)
+      local epath="$eff"; epath="${epath%%\?*}"; epath="${epath#*://}"; epath="${epath#*/}"
+      ver=$(printf '%s' "$epath" | grep -oP '\d+\.\d+(\.\d+){0,3}' | head -1 || true)
       [ -n "$ver" ] || ver="1.0.0"
     fi
     echo "resolved: $asset ($ver)"
