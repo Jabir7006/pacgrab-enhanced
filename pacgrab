@@ -148,7 +148,7 @@ asset_label() { # $1=score $2=asset name $3=1 when it is the top recommendation
 # "resource-1.0.zip" is NOT read as a source archive.
 SRC_ASSET_RE='(^|[-_./])(source|sources|src|orig|srpm|srcpkg|snapshot)([-_.]|$)|\.src\.rpm$'
 # documentation / metadata / non-launcher extensions for app-tree detection
-APP_FILE_EXCLUDE_RE='\.(png|svg|xpm|ico|gif|jpe?g|webp|bmp|tiff|mp4|webm|mkv|ogg|mp3|wav|flac|opus|ttf|otf|woff2?|txt|md|html|desktop|xml|json|c|h|o|a|m4|am|in|ac|la|pc|[1-9]|so(\..*)?|service|service\.in|conf|policy|rule|rules|metainfo|appdata|po|mo|db|ini|cfg|yaml|yml|lock|repos?)$'
+APP_FILE_EXCLUDE_RE='(^|/)(README|LICENSE|LICENCE|COPYING|NOTICE|AUTHORS|CONTRIBUTORS|CHANGELOG|CHANGES|INSTALL|MAKEFILE)(\..*)?$|\.(png|svg|xpm|ico|gif|jpe?g|webp|bmp|tiff|mp4|webm|mkv|ogg|mp3|wav|flac|opus|ttf|otf|woff2?|txt|md|html|desktop|xml|json|c|h|o|a|m4|am|in|ac|la|pc|[1-9]|so(\..*)?|service|service\.in|conf|policy|rule|rules|metainfo|appdata|po|mo|db|ini|cfg|yaml|yml|lock|repos?)$'
 
 wait_lock() { # wait up to $1 seconds (default 600) for the pacman db lock
   local timeout="${1:-600}" waited=0
@@ -673,7 +673,7 @@ bump_url() {
   grep -qF -- "$newurl" "$tmp" || {
     local gh; gh=$(grep -oP '^_github="\K[^"]+' "$tmp" || true); rm -f "$tmp"
     if [ -n "$gh" ]; then
-      die "bump failed: $name is a GitHub recipe - bump by version: pacgrab bump $name <newver>"
+      die "bump failed: $name is a GitHub recipe - regenerate with: pacgrab refresh $name"
     fi
     die "bump failed: old URL not found in $d/PKGBUILD - edit it manually"
   }
@@ -719,12 +719,21 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
   need curl
   gh=$(grep -oP '^_github="\K[^"]+' "$d/PKGBUILD" || true)
   [ -n "$gh" ] || die "no _github=\"OWNER/REPO\" in PKGBUILD"
-  latest=$(gh_latest_json "$gh" | grep -oP '"tag_name":\s*"\Kv?[\d.]+' | head -1 || true)
-  [ -n "$latest" ] || die "could not fetch latest release for $gh"
-  latest=${latest#v}
+  local rtag
+  rtag=$(gh_latest_json "$gh" | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
+  [ -n "$rtag" ] || die "could not fetch latest release for $gh"
+  latest="${rtag#v}"; latest="${latest//-/_}"
+  latest=$(printf '%s' "$latest" | tr -cd 'A-Za-z0-9._+')
+  [ -n "$latest" ] || die "could not parse latest release tag '$rtag' for $gh"
   current=$( ( source "$d/PKGBUILD" 2>/dev/null && echo "$pkgver" ) ) \
     || die "$d/PKGBUILD is not sourceable - fix it first"
   if [ "$latest" = "$current" ]; then echo "$1 already at $current"; return 0; fi
+  # A tag like v1.2.3-rc1 or 2024-05-01 cannot be expressed in the
+  # v$pkgver URL template (pkgver cannot contain '-'): skip gracefully
+  # instead of writing a recipe whose download URL 404s.
+  if [[ ! "$rtag" =~ ^v?[0-9][0-9A-Za-z._+]*$ ]]; then
+    die "automatic bump skipped for $1: tag '$rtag' does not fit the URL template - update manually: pacgrab <new-url>"
+  fi
   echo "$1: $current -> $latest"
   sed -i "s/^pkgver=.*/pkgver=$latest/; s/^pkgrel=.*/pkgrel=1/" "$d/PKGBUILD"
   # same URL-ish swap as the explicit-version path: _pacgrab_url/source carry
@@ -781,8 +790,9 @@ check_one() {
       echo "$name: check failed - github unreachable or rate limited ($current unchanged)"
       return 0
     fi
-    latest=$(printf '%s' "$body" | grep -oP '"tag_name":\s*"\Kv?[\d.]+' | head -1 || true)
-    latest=${latest#v}
+    latest=$(printf '%s' "$body" | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
+    latest=${latest#v}; latest=${latest//-/_}
+    latest=$(printf '%s' "$latest" | tr -cd 'A-Za-z0-9._+')
     if [ -n "$latest" ] && [ "$latest" != "$current" ]; then
       echo "$name: $current -> $latest ($gh)"
     else
@@ -1342,9 +1352,9 @@ cmd_add() {
     local atmpl; atmpl=$(gh_asset_template "$asset" "$tag" "$ver")
     if [[ "$tag" == v* ]]; then srcurl="https://github.com/$gh/releases/download/v\$pkgver/$atmpl"
     else srcurl="https://github.com/$gh/releases/download/\$pkgver/$atmpl"; fi
-  elif [[ "$url" =~ github\.com/([^/]+/[^/]+?)(/.*)?$ ]]; then
+  elif [[ "$url" =~ github\.com/([^/?#]+/[^/?#]+?)([/?#].*)?$ ]]; then
     gh="${BASH_REMATCH[1]}"
-    # accept clone-style URLs: github.com/owner/repo.git[ /]
+    # accept clone-style URLs and URL tails: github.com/owner/repo.git[/|?|#]
     gh="${gh%/}"; gh="${gh%.git}"; gh="${gh%/}"
     [[ "$gh" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "unsupported GitHub repository '$gh'"
     echo "resolving latest release for $gh..."
@@ -1389,6 +1399,8 @@ cmd_add() {
     # By default hide assets that cannot be used on Arch Linux x86_64
     # (score < 40: ARM/Windows/macOS, .apk/.exe/.sh, source snapshots,
     # checksums/signatures). --all shows every release asset.
+    local interactive=0
+    if [ "${PACGRAB_AUTO:-0}" != 1 ] && (exec </dev/tty) 2>/dev/null; then interactive=1; fi
     local -a shown=()
     local idx
     for idx in "${order[@]}"; do
@@ -1397,6 +1409,9 @@ cmd_add() {
       fi
     done
     if [ ${#shown[@]} -eq 0 ]; then
+      if [ "$interactive" -eq 0 ]; then
+        die "no compatible Arch Linux x86_64 asset found for $gh ($tag) - use --all to list every asset, or paste a direct asset URL"
+      fi
       echo "no compatible Arch Linux x86_64 asset found - showing all release assets (use --all to always see everything)" >&2
       shown=("${order[@]}")
     fi
@@ -1413,7 +1428,7 @@ cmd_add() {
     done
     local chosen_idx="$rec_idx" choice="" total="${#shown[@]}" def_note="Enter=1"
     if [ "$rec_ok" -eq 1 ]; then def_note="Enter=1 recommended"; fi
-    if [ "${PACGRAB_AUTO:-0}" != 1 ] && (exec </dev/tty) 2>/dev/null; then
+    if [ "$interactive" -eq 1 ]; then
       while true; do
         printf 'Select asset [1-%d, %s, q=quit]: ' "$total" "$def_note" >&2
         if ! read -r choice </dev/tty; then
@@ -1445,6 +1460,8 @@ cmd_add() {
     local atmpl; atmpl=$(gh_asset_template "$asset" "$tag" "$ver")
     if [[ "$tag" == v* ]]; then srcurl="https://github.com/$gh/releases/download/v\$pkgver/$atmpl"
     else srcurl="https://github.com/$gh/releases/download/\$pkgver/$atmpl"; fi
+  elif [[ "$url" =~ github\.com/ ]]; then
+    die "unsupported GitHub URL: $url (use https://github.com/OWNER/REPO or a direct .../releases/download/... asset link)"
   elif [[ "$url" =~ ^https?:// ]]; then
     echo "generic URL (no GitHub autoupdate - later: pacgrab <new-url>)"
     aurl="$url"
@@ -1547,7 +1564,8 @@ cmd_add() {
   local pkginfo="" pi_name="" pi_desc=""
   local -a pi_lics=() pi_deps=() pi_opt=() pi_prov=() pi_conf=() pi_repl=()
   if [[ "$asset" =~ \.pkg\.tar(\.(zst|xz|gz|bz2|lz4|lzo|lrz|Z))?$ ]]; then
-    pkginfo=$(bsdtar -xOf "$tmp/$asset" .PKGINFO 2>/dev/null || true)
+    pkginfo=$(bsdtar -xOf "$tmp/$asset" .PKGINFO 2>/dev/null \
+              || bsdtar -xOf "$tmp/$asset" ./.PKGINFO 2>/dev/null || true)
     [ -n "$pkginfo" ] || die "$asset looks like an Arch package but has no .PKGINFO"
     local k v
     while IFS= read -r line; do
@@ -1567,7 +1585,12 @@ cmd_add() {
     [ -n "$pi_name" ] || die "$asset: .PKGINFO has no pkgname"
     stem="${pi_name%-bin}"
   else
-  stem="${stem%.tar.gz}"; stem="${stem%.tgz}"; stem="${stem%.tar.xz}"; stem="${stem%.zip}"; stem="${stem%.deb}"; stem="${stem%.AppImage}"
+  # strip every supported archive/package extension (not just .tar.gz/.zip)
+  local ext
+  for ext in .tar.gz .tgz .tar.xz .txz .tar.zst .tzst .tar.bz2 .tbz2 .tar.lzma .tar.lz \
+             .zip .deb .AppImage .appimage .rpm .cpio .7z .rar .run; do
+    stem="${stem%$ext}"
+  done
   stem="${stem//-/_}"; stem="${stem//$ver/}" # remove version if embedded
   stem=$(printf '%s' "$stem" | sed -E 's/[-_]+(linux|x86_64|amd64|aarch64|arm64|unknown|musl|darwin|windows|apple|pc|static|gnu).*//I; s/[-_]+v$//I; s/[-_.]+$//; s/[-_[:space:]]+/-/g')
   fi
@@ -1598,7 +1621,7 @@ cmd_add() {
     fi
     if [ "$existing_url" = "$aurl_q" ]; then
       local curinfo; curinfo=$(pkg_info "$d")
-      echo "$name: already at this URL (${curinfo##* })"
+      echo "$name: already at this URL (${curinfo##* }) - to regenerate the recipe: pacgrab refresh $name"
       rm -rf "$tmp"
       return 0
     fi
@@ -1618,7 +1641,7 @@ cmd_add() {
   : > "$listing" # deb/appimage list no archive, but the greps below still run
   if [ -n "$pkginfo" ]; then
     kind="pacpkg"
-    bsdtar -tf "$tmp/$asset" > "$listing" 2>/dev/null || true
+    bsdtar -tf "$tmp/$asset" 2>/dev/null | sed -E 's|^\./||; s|/\.$||; /^$/d' > "$listing" || true
     binname=$(grep -oP '^(\./)?usr/bin/\K[^/]+$' "$listing" | head -1 || true)
     [ -n "$binname" ] || binname="$stem"
   elif [[ "$asset" == *.AppImage ]]; then
@@ -1707,11 +1730,24 @@ cmd_add() {
       if [ "$(head -c 4 "$tmp/$asset")" = "$(printf '\177ELF')" ]; then
         kind="rawbin" # bare ELF like sonora's release asset: straight to /usr/bin
         binname="${name%-bin}"
+      elif head -c 512 "$tmp/$asset" 2>/dev/null | grep -qiE '<!doctype html|<html'; then
+        die "URL returned an HTML page instead of a file: $aurl (paste a direct release asset/download link)"
       else
         die "cannot list archive $asset (not a supported archive or binary?)"
       fi
     else
+    # normalize ./ prefixes from tarballs built with `tar -C dir .` so `top`
+    # and every layout match below see clean relative paths
+    sed -i -E 's|^\./||; s|/\.$||; /^$/d' "$listing"
     top=$(head -1 "$listing" | cut -d/ -f1)
+    # A real wrapper directory means every entry lives under "<top>/". An
+    # archive with several root entries (bin/, share/, README, ...) has no
+    # wrapper: use "." as top and ./ prefix entries so ^$top/ patterns match.
+    if [ "$(cut -d/ -f1 "$listing" | sort -u | wc -l)" -ne 1 ] \
+       || ! grep -q "^$top/" "$listing" || grep -qx "$top" "$listing"; then
+      top="."
+      sed -i 's|^|./|' "$listing"
+    fi
     # Files carrying an executable permission bit (from bsdtar's verbose
     # listing). Used to find the launcher when the name doesn't match: the
     # first regular file is often README.md/LICENSE, not the binary.
@@ -1720,8 +1756,12 @@ cmd_add() {
       $1 ~ /^-/ && $1 ~ /x/ {
         line=$0
         sub(/^([^ ]+[ ]+){8}/, "", line)
+        sub(/^\.\//, "", line)
         print line
       }' | grep -viP '/(postinst|postinstall|preinst|prerm|postrm|uninstall|install)(\.sh)?$' > "$exe_list" || true
+    if [ "$top" = "." ]; then
+      sed -i 's|^|./|' "$exe_list"
+    fi
     # ready-made FHS tree (bennu: <top>/usr/{bin,lib,share}, or usr/ at the
     # archive root): ship usr/ as-is, it already has its desktop/icons/units
     if grep -qP '^(\./)?usr/bin/[^/]+$' "$listing"; then
@@ -1951,7 +1991,8 @@ cmd_add() {
           singlebin) member="${binpath:-$binname}" ;;
         esac
         if [ -n "$member" ]; then
-          if bsdtar -xOf "$tmp/$asset" "$member" > "$probe" 2>/dev/null; then ok=1; fi
+          if bsdtar -xOf "$tmp/$asset" "$member" > "$probe" 2>/dev/null \
+             || bsdtar -xOf "$tmp/$asset" "./$member" > "$probe" 2>/dev/null; then ok=1; fi
         fi
       fi
       terminal="true"
@@ -2018,8 +2059,12 @@ EOF
       local installline="" descq lic_q
       # pacman runs .INSTALL hooks from the package: carry them over
       if grep -qx '\.INSTALL' "$listing"; then
-        bsdtar -xOf "$tmp/$asset" .INSTALL > "$d/$name.install"
-        installline="install=$name.install"
+        if bsdtar -xOf "$tmp/$asset" .INSTALL > "$d/$name.install" 2>/dev/null \
+           || bsdtar -xOf "$tmp/$asset" ./.INSTALL > "$d/$name.install" 2>/dev/null; then
+          installline="install=$name.install"
+        else
+          rm -f "$d/$name.install"
+        fi
       fi
       if [ ${#pi_lics[@]} -gt 0 ]; then lic_q=$(pkgsingle "${pi_lics[@]}"); else lic_q=" 'custom'"; fi
       descq=${pi_desc:-$binname local build ($prov)}
