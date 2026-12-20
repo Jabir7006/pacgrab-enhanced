@@ -563,7 +563,7 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
   need curl; need updpkgsums
   gh=$(grep -oP '^_github="\K[^"]+' "$d/PKGBUILD" || true)
   [ -n "$gh" ] || die "no _github=\"OWNER/REPO\" in PKGBUILD"
-  latest=$(curl -fsSL "https://api.github.com/repos/$gh/releases/latest" | grep -oP '"tag_name":\s*"\Kv?[\d.]+' | head -1 || true)
+  latest=$(gh_latest_json "$gh" | grep -oP '"tag_name":\s*"\Kv?[\d.]+' | head -1 || true)
   [ -n "$latest" ] || die "could not fetch latest release for $gh"
   latest=${latest#v}
   current=$( ( source "$d/PKGBUILD" 2>/dev/null && echo "$pkgver" ) ) \
@@ -583,6 +583,34 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
 
 norm_ver() { printf '%s' "$1" | grep -oP '^\d+(\.\d+){0,3}' | awk -F. '{printf "%d.%d.%d", $1, $2+0, $3+0}'; }
 
+GH_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/pacgrab/gh"
+# gh_latest_json <owner/repo> [force]: print the latest-release JSON.
+# Cached for PACGRAB_API_TTL seconds (default 4h) so repeated -Syu runs stay
+# under GitHub's 60 req/h unauthenticated limit and are instant on slow links;
+# a stale cache is used as fallback when the API/network fails. force=1 skips
+# the freshness check (newest data, still refreshes the cache).
+gh_latest_json() {
+  local gh="$1" force="${2:-0}" f body now mtime
+  f="$GH_CACHE_DIR/${gh//\//_}.json"
+  if [ "$force" = 0 ] && [ -f "$f" ]; then
+    now=$(date +%s); mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    if [ $((now - mtime)) -lt "${PACGRAB_API_TTL:-14400}" ]; then
+      cat "$f"; return 0
+    fi
+  fi
+  if body=$(curl -fsSL --connect-timeout 5 --max-time 20 \
+      "https://api.github.com/repos/$gh/releases/latest" 2>/dev/null) && [ -n "$body" ]; then
+    mkdir -p "$GH_CACHE_DIR" 2>/dev/null || true
+    if printf '%s' "$body" > "$f.tmp" 2>/dev/null; then
+      mv -f "$f.tmp" "$f" 2>/dev/null || rm -f "$f.tmp"
+    fi
+    printf '%s' "$body"
+    return 0
+  fi
+  if [ -f "$f" ] && [ -s "$f" ]; then cat "$f"; return 0; fi
+  return 1
+}
+
 # $1=recipe dir -> print that recipe's one-line update status
 check_one() {
   local d="$1" name gh cu cr current latest body rc=0
@@ -591,16 +619,10 @@ check_one() {
   if [ -n "$gh" ]; then
     current=$( ( source "$d/PKGBUILD" 2>/dev/null && echo "$pkgver" ) ) \
       || { echo "$name: check failed - PKGBUILD not sourceable"; return 0; }
-    # a status check must never hang the command; and a failed fetch must not
-    # be reported as "up to date" (github rate-limits unauthenticated clients)
-    body=$(curl -fsSL --connect-timeout 5 --max-time 15 \
-      "https://api.github.com/repos/$gh/releases/latest" 2>/dev/null) || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      if [ "$rc" -eq 22 ]; then
-        echo "$name: check failed - github said no (rate limited? $current unchanged)"
-      else
-        echo "$name: check failed - github unreachable (rc=$rc, $current unchanged)"
-      fi
+    # a status check must never hang the command; API responses are cached
+    # (gh_latest_json) so repeated checks do not burn the 60 req/h limit
+    if ! body=$(gh_latest_json "$gh"); then
+      echo "$name: check failed - github unreachable or rate limited ($current unchanged)"
       return 0
     fi
     latest=$(printf '%s' "$body" | grep -oP '"tag_name":\s*"\Kv?[\d.]+' | head -1 || true)
@@ -641,15 +663,22 @@ check_one() {
   fi
 }
 
-cmd_check() { # check for updates without bumping
-  # each recipe talks to a different server - run the lookups together rather
-  # than one curl after another, then print in directory order
-  local d outdir i=0 f
+cmd_check() { # check for updates without bumping (bounded parallelism)
+  # each recipe talks to a different server - run up to PACGRAB_JOBS (default
+  # 3) lookups at once instead of one curl after another or an unbounded
+  # fork bomb, then print in directory order
+  local d outdir i=0 f running=0
+  local maxjobs="${PACGRAB_JOBS:-3}"
+  [[ "$maxjobs" =~ ^[1-9][0-9]*$ ]] || maxjobs=3
   outdir=$(mktemp -d "${TMPDIR:-/tmp}/pacgrab-check-XXXXXX") || return 1
   for d in "$BASE"/*/; do
     [ -f "$d/PKGBUILD" ] || continue
     ( check_one "$d" >"$outdir/$i" ) &
-    i=$((i+1))
+    i=$((i+1)); running=$((running+1))
+    if [ "$running" -ge "$maxjobs" ]; then
+      wait -n 2>/dev/null || wait || true
+      running=$((running-1))
+    fi
   done
   wait || true
   for ((f=0; f<i; f++)); do
@@ -1081,7 +1110,7 @@ cmd_add() {
     [[ "$gh" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "unsupported GitHub repository '$gh'"
     echo "resolving latest release for $gh..."
     local json
-    json=$(curl -fsSL "https://api.github.com/repos/$gh/releases/latest") || die "GitHub API failed"
+    json=$(gh_latest_json "$gh" force) || die "GitHub API failed"
     tag=$(printf '%s' "$json" | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
     [ -n "$tag" ] || die "no releases for $gh"
     mapfile -t cands < <(printf '%s' "$json" | grep -oP '"browser_download_url":\s*"\K[^"]+')
