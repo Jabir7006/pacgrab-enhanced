@@ -38,6 +38,23 @@ sanitize_asset() {
 # single-quote-escape a list of values for a bash array in a PKGBUILD
 pkgsingle() { local s; for s in "$@"; do printf " '%s'" "${s//\'/\'\\\'\'}"; done; }
 
+# Build a GitHub asset-name template for a double-quoted PKGBUILD string.
+# The ${pkgver} placeholder must stay live for makepkg to expand, while
+# every other character from the (untrusted) asset name is dq-escaped.
+gh_asset_template() { # $1=raw asset name  $2=tag  $3=pkgver
+  local raw="$1" tag="$2" ver="$3" pver='${pkgver}' tpl out="" rest
+  tpl="${raw//$tag/v$pver}"
+  if [[ "$tag" != v* ]]; then tpl="${raw//$tag/$pver}"; fi
+  if [ "$tpl" = "$raw" ]; then tpl="${raw//$ver/$pver}"; fi
+  rest="$tpl"
+  while [[ "$rest" == *"$pver"* ]]; do
+    out+=$(dq "${rest%%"$pver"*}")"$pver"
+    rest="${rest#*"$pver"}"
+  done
+  out+=$(dq "$rest")
+  printf '%s' "$out"
+}
+
 # human-readable byte size for the asset picker
 human_size() {
   local b="${1:-0}"
@@ -1268,8 +1285,7 @@ cmd_add() {
     # died as "pkgver_amd64: unbound variable". It rides in a variable because
     # writing the escape inline makes bash close the ${...} at the inner brace.
     local pver='${pkgver}'
-    local atmpl="${asset//$tag/v$pver}"; [[ "$tag" == v* ]] || atmpl="${asset//$tag/$pver}"
-    if [[ "$atmpl" == "$asset" ]]; then atmpl="${asset//$ver/$pver}"; fi
+    local atmpl; atmpl=$(gh_asset_template "$asset" "$tag" "$ver")
     if [[ "$tag" == v* ]]; then srcurl="https://github.com/$gh/releases/download/v\$pkgver/$atmpl"
     else srcurl="https://github.com/$gh/releases/download/\$pkgver/$atmpl"; fi
   elif [[ "$url" =~ github\.com/([^/]+/[^/]+?)(/.*)?$ ]]; then
@@ -1357,8 +1373,7 @@ cmd_add() {
     # died as "pkgver_amd64: unbound variable". It rides in a variable because
     # writing the escape inline makes bash close the ${...} at the inner brace.
     local pver='${pkgver}'
-    local atmpl="${asset//$tag/v$pver}"; [[ "$tag" == v* ]] || atmpl="${asset//$tag/$pver}"
-    if [[ "$atmpl" == "$asset" ]]; then atmpl="${asset//$ver/$pver}"; fi
+    local atmpl; atmpl=$(gh_asset_template "$asset" "$tag" "$ver")
     if [[ "$tag" == v* ]]; then srcurl="https://github.com/$gh/releases/download/v\$pkgver/$atmpl"
     else srcurl="https://github.com/$gh/releases/download/\$pkgver/$atmpl"; fi
   elif [[ "$url" =~ ^https?:// ]]; then
@@ -1398,6 +1413,9 @@ cmd_add() {
     fi
     echo "resolved: $asset ($ver)"
   fi
+  # PKGBUILD-embedded copy of the download URL: API-provided URLs can carry
+  # shell metacharacters, so escape for the double-quoted _pacgrab_url= line.
+  local aurl_q; aurl_q=$(dq "$aurl")
   # deterministic cache path: reuse across runs, resume partials
   local final="$srcdest/$asset"
   if [ ! -f "$final" ]; then
@@ -1492,7 +1510,7 @@ cmd_add() {
   # same app switching to an upstream .pkg.tar.* (twindesk-bin: deb repack 2.4.0 ->
   # pkg 3.0.0): the old recipe can't fetch the new asset, so regenerate it instead
   # of rebuilding the stale one. The old PKGBUILD is kept as PKGBUILD.prev.
-  if [ -n "$pkginfo" ] && [ -f "$d/PKGBUILD" ] && ! grep -qxF -- "_pacgrab_url=\"$aurl\"" "$d/PKGBUILD"; then
+  if [ -n "$pkginfo" ] && [ -f "$d/PKGBUILD" ] && ! grep -qxF -- "_pacgrab_url=\"$aurl_q\"" "$d/PKGBUILD"; then
     echo "$d exists for a different asset - regenerating recipe (old one: PKGBUILD.prev)"
     mv -f "$d/PKGBUILD" "$d/PKGBUILD.prev"
     rm -f "$d"/*.desktop "$d"/*.install
@@ -1509,7 +1527,7 @@ cmd_add() {
           case "$u" in *icon.png|*icon.svg) continue;; *://*) echo "$u"; break;; esac
         done' _ "$d" || true)
     fi
-    if [ "$existing_url" = "$aurl" ]; then
+    if [ "$existing_url" = "$aurl_q" ]; then
       local curinfo; curinfo=$(pkg_info "$d")
       echo "$name: already at this URL (${curinfo##* })"
       rm -rf "$tmp"
@@ -1884,7 +1902,7 @@ depends=('hicolor-icon-theme' 'gcc-libs' 'glibc')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 source=("$asset::$srcurl")
 sha256sums=('$sum')
 
@@ -1922,7 +1940,7 @@ $installline
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 _asset="${atmpl:-$asset}"
 source=("\$_asset::$srcurl")
 noextract=("\$_asset")
@@ -1951,7 +1969,7 @@ depends=('hicolor-icon-theme' 'gcc-libs' 'glibc')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
@@ -1978,7 +1996,7 @@ depends=('hicolor-icon-theme' 'fuse2')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
@@ -2009,7 +2027,7 @@ depends=('hicolor-icon-theme'$(printf " '%s'" "${debdeps[@]}" | sed "s/ ''//"))
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 _asset="${atmpl:-$asset}"
 source=("\$_asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
@@ -2081,7 +2099,7 @@ depends=('hicolor-icon-theme' 'gcc-libs' 'glibc')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
@@ -2129,7 +2147,7 @@ depends=('gcc-libs' 'glibc' 'hicolor-icon-theme')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
@@ -2178,7 +2196,7 @@ depends=('gcc-libs' 'glibc')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-_pacgrab_url="$aurl"
+_pacgrab_url="$aurl_q"
 source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
