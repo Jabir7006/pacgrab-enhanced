@@ -90,7 +90,8 @@ pacgrab recipe [p ...]    look inside recipes: one line each, or print full PKGB
 pacgrab build <name ...>  build and install one or more managed packages
 pacgrab check             show which GitHub packages have updates
 pacgrab sync [name ...]   install recipe desktops+icons directly, no rebuild
-pacgrab refresh [name]    regenerate a recipe from its URL; no name = timer-style update
+pacgrab refresh [name]    regenerate a recipe from its URL; no name = check + rebuild all outdated
+pacgrab pre-sync          check + rebuild outdated recipes into the repo db (no install, no sudo)
 pacgrab new <name> O/R    scaffold a recipe by hand from GitHub owner/repo
 pacgrab fix-conflicts     delete unowned files that would block pacgrab package installs
 pacgrab prune [--yes]     delete recipes for apps that are not installed
@@ -105,24 +106,20 @@ Run `pacgrab help` for the same list. A bare URL short-circuits to install:
 pacgrab https://github.com/owner/repo/releases/download/v1.2.3/app-linux-x86_64.tar.gz
 ```
 
-### Autoupdates
+### Updates
 
-GitHub-backed recipes self-update: `install.sh` enables a daily systemd user
-timer that checks GitHub, rebuilds what's outdated and publishes it to the
-local `[pacgrab]` repo (a timer session has no sudo, so it prints the
-`sudo pacman -U ...` line for you to run instead), and updates the pacgrab
-scripts themselves to the latest version from this repo. Logs land in
-`~/.local/share/pacgrab/update.log`. To run the same update by hand:
+There is no background timer. GitHub-backed recipes are checked and rebuilt
+only when you ask for it:
 
 ```sh
-pacgrab refresh   # no name: self-update + bump/rebuild everything, build-only
+pacgrab pre-sync  # check GitHub, bump + rebuild outdated recipes into the repo db (build-only)
+pacgrab refresh   # same as pre-sync, forced
 ```
 
-To opt out:
-
-```sh
-systemctl --user disable --now pacgrab-update.timer
-```
+`pre-sync` never installs anything and never needs sudo: it publishes the new
+packages to the local `[pacgrab]` repo database so the next `pacman -Syu`
+picks them up like any other upgrade. It is debounced (60 s) so running it
+twice in one upgrade does nothing the second time.
 
 ### The TUI
 

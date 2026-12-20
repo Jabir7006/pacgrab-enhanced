@@ -8,9 +8,8 @@
 #   2. symlinks them into ~/.local/bin so they are on PATH
 #   3. runs `pacgrab setup`: seeds the local repo db and appends the [pacgrab]
 #      section to /etc/pacman.conf (idempotent; asks for sudo once)
-#   4. enables the daily autoupdate timer: rebuilds outdated recipes and
-#      updates pacgrab itself (best-effort; opt out with
-#      `systemctl --user disable --now pacgrab-update.timer`)
+#   4. no background timer - pacgrab packages are refreshed before a system
+#      upgrade (sudo pacman -Syu / yay -Syu)
 #
 # Env overrides:
 #   PREFIX      where to symlink the scripts  (default: ~/.local/bin)
@@ -45,10 +44,6 @@ echo "symlinked into $PREFIX"
 
 # seed the repo db + wire up /etc/pacman.conf
 "$BASE/pacgrab" setup
-
-# daily autoupdates: enable the user timer (best-effort - needs a user systemd
-# session, which a normal login shell has; failure only means no auto-updates)
-"$BASE/pacgrab" timer-setup || echo "note: update timer not enabled - run: systemctl --user enable --now pacgrab-update.timer"
 
 echo
 echo "done. next steps:"

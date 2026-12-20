@@ -251,9 +251,9 @@ cmd_build() { # $@=pkgnames
     # build re-downloads what cmd_add already fetched (134 MB for Lunar).
     local srcdest="${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}"
     ( cd "$d" && SRCDEST="$srcdest" makepkg --printsrcinfo > .SRCINFO && SRCDEST="$srcdest" makepkg -scf --noconfirm ) || { echo "FAILED: $name"; fail=1; continue; }
-    # purging files that block the install needs sudo; a timer run has no TTY
-    # and must not delete anything on its own, so it is skipped there (the
-    # install step below is skipped too - both belong to the same install)
+    # purging files that block the install needs sudo; pre-sync runs
+    # build-only (no install), so it is skipped there - the wrapper clears
+    # conflicts as root before pacman starts the upgrade
     if [ "${PACGRAB_BUILD_ONLY:-0}" != 1 ]; then
       purge_conflicts "$d" || { echo "FAILED: $name (could not clear conflicts)"; fail=1; continue; }
     fi
@@ -276,10 +276,9 @@ cmd_build() { # $@=pkgnames
         continue 2
       fi
     done
-    # a systemd --user oneshot has no TTY: `sudo pacman -U` there always dies
-    # with "a terminal is required to read the password" (verified in the
-    # journal), so the timer builds, publishes to the [pacgrab] repo via
-    # cmd_repo below, and prints what to run instead of failing on sudo
+    # build-only mode (pre-sync / -Syu wrapper): builds, publishes to the
+    # [pacgrab] repo via cmd_repo below, and lets pacman install it in the
+    # same transaction instead of calling sudo here
     if [ "${PACGRAB_BUILD_ONLY:-0}" = 1 ]; then
       echo "built (not installed): ${realpkgs[*]}"
       echo "  install: sudo pacman -U ${realpkgs[*]}  (or: sudo pacman -Syu)"
@@ -1814,12 +1813,9 @@ cmd_prune() { # remove recipe dirs for packages that are not installed
   echo "pruned ${#dead[@]}."
 }
 
-cmd_refresh() { # refresh [name]: regenerate a recipe from its URL; no name = run the timer's update routine
-  # bare `pacgrab refresh` is the manual equivalent of the timer's nightly run:
-  # self-update the scripts, then bump+rebuild every outdated recipe. Share the
-  # helper with `timer-run` so the two can never drift apart.
+cmd_refresh() { # refresh [name]: regenerate a recipe from its URL; no name = check + rebuild all outdated
   if [ $# -eq 0 ]; then
-    cmd_update_routine
+    cmd_pre_sync --force
     return $?
   fi
   [ $# -eq 1 ] || die "usage: $0 refresh [name]"
@@ -2094,9 +2090,9 @@ cmd_update_all() { # bump+rebuild every _github package that is outdated
     # Subshell: cmd_update reports trouble with `die`, and die does `exit 1`.
     # An exit there used to abort the WHOLE run - the first broken recipe or
     # network blip killed the loop, everything alphabetically after it went
-    # unchecked, and the timer logged failed every night. `exit` only ends the
-    # subshell, so the failure is counted and the loop moves on; the summary
-    # line below is what the run reports.
+    # unchecked, and the nightly run logged failed every night. `exit` only
+    # ends the subshell, so the failure is counted and the loop moves on; the
+    # summary line below is what the run reports.
     if ( cmd_update "$name" ); then
       n=$((n+1))
     else
@@ -2107,7 +2103,7 @@ cmd_update_all() { # bump+rebuild every _github package that is outdated
   echo "update run: $n checked, ${#failed[@]} failed${failed:+ (${failed[*]})}"
 }
 
-cmd_self_update() { # fetch latest pacgrab + TUI into $BASE (best-effort: never fails the run)
+cmd_self_update() { # fetch latest pacgrab + TUI into $BASE (manual command, best-effort)
   local f tmp raw="$PG_RAW"
   # raw.githubusercontent.com's CDN can keep serving a stale /main for minutes
   # after a push. Resolve HEAD via the API and fetch by commit sha instead -
@@ -2139,52 +2135,32 @@ cmd_self_update() { # fetch latest pacgrab + TUI into $BASE (best-effort: never 
   return 0 # best-effort: recipe updates must still run when offline
 }
 
-# The timer's update routine, factored out so `timer-run` and a bare
-# `pacgrab refresh` do exactly the same thing: refresh the pacgrab scripts,
-# then bump+rebuild every outdated GitHub recipe. No TTY in a systemd oneshot
-# (and a manual refresh should behave identically), so no sudo: builds publish
-# to the [pacgrab] repo and print the install command instead of dying on
-# `sudo pacman -U`.
-cmd_update_routine() {
+# pre-sync: check every GitHub recipe, bump + rebuild what is outdated, and
+# publish the result to the local [pacgrab] repo db - without installing (no
+# sudo). This is what runs before `pacman -Syu` / `yay -Syu`, so the packages
+# are already in the repo db when pacman syncs it and the upgrade happens in
+# the same transaction as every other package. It is also what a bare
+# `pacgrab refresh` runs. Never fails the caller: a network problem must not
+# block a system upgrade.
+cmd_pre_sync() {
+  local force=0
+  [ "${1:-}" = "--force" ] && force=1
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/pacgrab"
+  local stamp="$cache/last-presync"
+  local debounce="${PACGRAB_PRESYNC_DEBOUNCE:-60}"
+  if [ "$force" -eq 0 ] && [ -f "$stamp" ]; then
+    local now mtime
+    now=$(date +%s); mtime=$(stat -c %Y "$stamp" 2>/dev/null || echo 0)
+    if [ $((now - mtime)) -lt "$debounce" ]; then
+      echo "pre-sync: already ran ${debounce}s window, skipping"
+      return 0
+    fi
+  fi
+  mkdir -p "$cache" 2>/dev/null || true
+  : > "$stamp" 2>/dev/null || true
   export PACGRAB_BUILD_ONLY=1
-  cmd_self_update
-  cmd_update_all
-}
-
-cmd_timer_install() { # install systemd user timer for daily autoupdates
-  local unitdir="$HOME/.config/systemd/user"
-  mkdir -p "$unitdir" "$HOME/.local/share/pacgrab"
-  cat > "$unitdir/pacgrab-update.service" <<EOF
-[Unit]
-Description=pacgrab autoupdate (update pacgrab itself, rebuild outdated local packages)
-
-[Service]
-Type=oneshot
-ExecStart=$BASE/pacgrab timer-run
-StandardOutput=append:%h/.local/share/pacgrab/update.log
-StandardError=append:%h/.local/share/pacgrab/update.log
-EOF
-  cat > "$unitdir/pacgrab-update.timer" <<EOF
-[Unit]
-Description=Daily pacgrab autoupdate
-
-[Timer]
-OnCalendar=daily
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-  systemctl --user daemon-reload
-  systemctl --user enable --now pacgrab-update.timer
-  echo "timer installed (daily). log: ~/.local/share/pacgrab/update.log"
-}
-
-cmd_timer_remove() {
-  systemctl --user disable --now pacgrab-update.timer 2>/dev/null || true
-  rm -f "$HOME/.config/systemd/user/pacgrab-update.service" "$HOME/.config/systemd/user/pacgrab-update.timer"
-  systemctl --user daemon-reload
-  echo "timer removed"
+  cmd_update_all || true
+  return 0
 }
 
 # recipe [pkg...] : look inside the recipes. No args = one line per recipe;
@@ -2258,7 +2234,8 @@ cmd_help() {
     "recipe [p ...]|look inside recipes: one line each, or print full PKGBUILD(s)"
     "build <name ...>|build and install one or more managed packages"
     "sync [name ...]|install recipe desktops+icons directly, no rebuild"
-    "refresh [name]|regenerate a recipe from its URL; no name = run the timer's update"
+    "refresh [name]|regenerate a recipe from its URL; no name = check + rebuild all outdated"
+    "pre-sync|check + rebuild outdated recipes into the repo db (used before pacman -Syu)"
     "fix-conflicts|delete unowned files that would block pacgrab package installs"
     "prune [--yes]|delete recipes for apps that are not installed"
     "check|show which GitHub packages have updates"
@@ -2284,16 +2261,14 @@ case "${1:-help}" in
   http*://*) cmd_add "$@" ;; # bare URL -> install or bump
   sync) shift; cmd_sync "$@" ;;
   refresh) shift; cmd_refresh "$@" ;;
-  fix-conflicts) cmd_fix_conflicts ;;
+  fix-conflicts) shift; cmd_fix_conflicts "$@" ;;
   prune) shift; cmd_prune "$@" ;;
-  timer-run) # internal: what pacgrab-update.service executes
-    cmd_update_routine ;;
+  pre-sync) shift; cmd_pre_sync "$@" ;;
   check) cmd_check ;;
   new) shift; cmd_new "$@" ;;
   clean) cmd_clean ;;
   repo) cmd_repo ;;
   setup) cmd_setup ;;
   self-update) cmd_self_update ;;
-  timer-setup) cmd_timer_install ;; # internal: what install.sh runs
   *) cmd_help; exit 1;;
 esac
