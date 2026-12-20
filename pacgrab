@@ -109,6 +109,9 @@ asset_score() {
   # an archive with no platform tag at all may be sources/helpers: keep it
   # below any platform-tagged package
   if [ "$plat" -eq 0 ] && [ "$base" -ge 200 ]; then score=200; fi
+  # a "-cli" build is usually a companion CLI, not the main app: rank it
+  # below the full app when both are in the release
+  if [[ "$n" =~ (^|[-_.])(cli|headless)([-_.]|$) ]]; then score=$((score - 30)); fi
   printf '%s' "$score"
 }
 
@@ -144,6 +147,8 @@ asset_label() { # $1=score $2=asset name $3=1 when it is the top recommendation
 # Matched as whole tokens (the "/" of a URL path counts as a boundary) so
 # "resource-1.0.zip" is NOT read as a source archive.
 SRC_ASSET_RE='(^|[-_./])(source|sources|src|orig|srpm|srcpkg|snapshot)([-_.]|$)|\.src\.rpm$'
+# documentation / metadata / non-launcher extensions for app-tree detection
+APP_FILE_EXCLUDE_RE='\.(png|svg|xpm|ico|gif|jpe?g|webp|bmp|tiff|mp4|webm|mkv|ogg|mp3|wav|flac|opus|ttf|otf|woff2?|txt|md|html|desktop|xml|json|c|h|o|a|m4|am|in|ac|la|pc|[1-9]|so(\..*)?|service|service\.in|conf|policy|rule|rules|metainfo|appdata|po|mo|db|ini|cfg|yaml|yml|lock|repos?)$'
 
 wait_lock() { # wait up to $1 seconds (default 600) for the pacman db lock
   local timeout="${1:-600}" waited=0
@@ -497,6 +502,42 @@ cmd_uninstall() { # uninstall <name> [--purge]: pacman -R it; source dir stays u
   cmd_repo >/dev/null 2>&1 || true
 }
 
+# Regenerate the sha256sums=() array in $d/PKGBUILD with makepkg's own
+# --geninteg (which also downloads missing sources into SRCDEST). Replaces
+# the external `updpkgsums` from pacman-contrib, which is not installed on
+# every system - its absence used to break every auto-update with
+# "error: missing updpkgsums".
+update_pkg_sums() { # $1=recipe dir
+  local d="$1"
+  local srcdest="${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}"
+  local genf tmp line
+  genf=$(mktemp "${TMPDIR:-/tmp}/pacgrab-geninteg-XXXXXX") || return 1
+  if ! ( cd "$d" && SRCDEST="$srcdest" makepkg --geninteg ) >"$genf" 2>/dev/null; then
+    rm -f "$genf"; return 1
+  fi
+  if ! grep -q '^sha256sums=' "$genf"; then
+    rm -f "$genf"; return 1
+  fi
+  tmp=$(mktemp "$d/.PKGBUILD.sums.XXXXXX") || { rm -f "$genf"; return 1; }
+  if ! awk -v genf="$genf" '
+      /^sha256sums=\(/ {
+        while ((getline line < genf) > 0) print line
+        close(genf)
+        skip = ($0 !~ /\)[[:space:]]*$/)
+        next
+      }
+      skip && /\)[[:space:]]*$/ { skip = 0; next }
+      skip { next }
+      { print }
+    ' "$d/PKGBUILD" > "$tmp"; then
+    rm -f "$genf" "$tmp"; return 1
+  fi
+  rm -f "$genf"
+  chmod --reference="$d/PKGBUILD" "$tmp" 2>/dev/null || chmod 644 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$d/PKGBUILD" || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
 # refresh_sums <dir>: regenerate sha256sums + .SRCINFO against pacgrab's shared
 # source cache (SRCDEST), so the bytes hashed here are the bytes `pacgrab build`
 # will verify. The cache key is the filename alone, which is constant for rolling
@@ -526,7 +567,7 @@ refresh_sums() {
   fname=${meta%%$'\t'*}; surl=${meta#*$'\t'}
   if [ -z "$fname" ] || [ -z "$surl" ]; then
     # no resolvable http source (local files, odd hand-made recipe): plain refresh
-    ( cd "$d" && updpkgsums && makepkg --printsrcinfo > .SRCINFO ) || return 1
+    update_pkg_sums "$d" && ( cd "$d" && makepkg --printsrcinfo > .SRCINFO ) || return 1
     return 0
   fi
   srcdest="${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}"
@@ -556,7 +597,7 @@ refresh_sums() {
   # the recipe's own src/ copy carries no URL provenance - drop it so only the
   # validated shared copy (or a fresh download) can end up in the sums
   rm -f "$d/src/$fname" "$d/src/$fname.part" 2>/dev/null || true
-  ( cd "$d" && SRCDEST="$srcdest" updpkgsums && makepkg --printsrcinfo > .SRCINFO ) || return 1
+  SRCDEST="$srcdest" update_pkg_sums "$d" && ( cd "$d" && makepkg --printsrcinfo > .SRCINFO ) || return 1
   if [ -f "$f" ]; then
     printf '%s' "$want" > "$f.url" 2>/dev/null || true
   fi
@@ -568,7 +609,7 @@ refresh_sums() {
 # from the link's path, refresh sums. Afterwards: pacgrab build <name>.
 bump_url() {
   local d="$1" name="$2" newurl="$3"
-  need curl; need updpkgsums
+  need curl
   local cur curver currel
   cur=$( ( source "$d/PKGBUILD" 2>/dev/null && printf '%s\n%s' "$pkgver" "${pkgrel:-1}" ) ) \
     || die "$d/PKGBUILD is not sourceable - fix it first"
@@ -661,7 +702,6 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
       || die "$d/PKGBUILD is not sourceable - fix it first"
     [ "$newver" != "$current" ] || { echo "$1 already at $current"; return 0; }
     echo "$1: $current -> $newver"
-    need updpkgsums
     # anchor to pkgver=: the old unanchored s/$current/$newver/g also rewrote
     # _pacgrab_url/pkgdesc and digits INSIDE sha256sums, and an unescaped '.' in
     # the pattern matched any character. URL-ish lines are swapped on purpose
@@ -676,7 +716,7 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
   [ $# -eq 1 ] || die "usage: $0 bump <pkgname> [new-version | new-url]"
   d="$BASE/$1"
   [ -f "$d/PKGBUILD" ] || die "no PKGBUILD in $d"
-  need curl; need updpkgsums
+  need curl
   gh=$(grep -oP '^_github="\K[^"]+' "$d/PKGBUILD" || true)
   [ -n "$gh" ] || die "no _github=\"OWNER/REPO\" in PKGBUILD"
   latest=$(gh_latest_json "$gh" | grep -oP '"tag_name":\s*"\Kv?[\d.]+' | head -1 || true)
@@ -693,7 +733,7 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
   local esc_cur; esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
   sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$latest|g" "$d/PKGBUILD"
   # subshell so the leaked `cd` can't move the script's cwd, and so a failed
-  # updpkgsums is reported instead of leaving pkgver bumped with stale sums
+  # makepkg --geninteg is reported instead of leaving pkgver bumped with stale sums
   refresh_sums "$d" || die "bump failed: could not refresh checksums in $d"
 }
 
@@ -830,7 +870,7 @@ depends=('hicolor-icon-theme')
 options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
-# EDIT: point to the real release asset, then run updpkgsums
+# EDIT: point to the real release asset, then run: pacgrab build <name>
 source=("\$pkgname-\$pkgver.tar.gz::https://github.com/$gh/releases/download/v\$pkgver/")
 sha256sums=('SKIP')
 
@@ -1672,6 +1712,16 @@ cmd_add() {
       fi
     else
     top=$(head -1 "$listing" | cut -d/ -f1)
+    # Files carrying an executable permission bit (from bsdtar's verbose
+    # listing). Used to find the launcher when the name doesn't match: the
+    # first regular file is often README.md/LICENSE, not the binary.
+    local exe_list="$tmp/exe.txt"
+    bsdtar -tvf "$tmp/$asset" 2>/dev/null | awk '
+      $1 ~ /^-/ && $1 ~ /x/ {
+        line=$0
+        sub(/^([^ ]+[ ]+){8}/, "", line)
+        print line
+      }' | grep -viP '/(postinst|postinstall|preinst|prerm|postrm|uninstall|install)(\.sh)?$' > "$exe_list" || true
     # ready-made FHS tree (bennu: <top>/usr/{bin,lib,share}, or usr/ at the
     # archive root): ship usr/ as-is, it already has its desktop/icons/units
     if grep -qP '^(\./)?usr/bin/[^/]+$' "$listing"; then
@@ -1715,12 +1765,35 @@ cmd_add() {
         binpath="${binpath#$top/}"; binname="${name%-bin}"
         [ -z "$icon_rel" ] && icon_rel=$(grep -oP "^${_ldir}/[^/]+\.(png|svg)$" "$listing" | head -1 || true)
       else
-        # single binary: top-level file, else the lone file one level down
-        binname=$(grep -v '/$' "$listing" | grep -v '/' | head -1 | xargs basename 2>/dev/null || true)
-        kind="singlebin"; binpath=""
-        if [ -z "$binname" ]; then
-          binpath=$(grep -v '/$' "$listing" | head -1 || true)
-          binpath="${binpath#$top/}"; binname="$(basename "$binpath")"
+        # No name match. Use the executable files from the verbose listing:
+        # - exactly one executable -> a single-binary release (possibly inside
+        #   a top-level dir alongside README/LICENSE): install just that file
+        # - several executables  -> opttree, preferring a name matching the
+        #   first word of the package stem, else the shallowest one
+        local -a exes=()
+        while IFS= read -r e; do [ -n "$e" ] && exes+=("$e"); done < "$exe_list"
+        if [ ${#exes[@]} -eq 1 ]; then
+          kind="singlebin"
+          binpath="${exes[0]}"; binname="$(basename "$binpath")"
+        elif [ ${#exes[@]} -gt 1 ]; then
+          local word="${stem%%-*}" pick=""
+          pick=$(printf '%s\n' "${exes[@]}" | grep -iP "/[^/]*$word[^/]*$" | awk -F/ '{print NF-1, $0}' | sort -n | cut -d' ' -f2- | head -1 || true)
+          [ -n "$pick" ] || pick=$(printf '%s\n' "${exes[@]}" | awk -F/ '{print NF-1, $0}' | sort -n | cut -d' ' -f2- | head -1 || true)
+          if [ -n "$pick" ]; then
+            kind="opttree"
+            local _edir="${pick%/*}"
+            binpath="${pick#$top/}"; binname="${name%-bin}"
+            [ -z "$icon_rel" ] && icon_rel=$(grep -oP "^\Q${_edir}\E/[^/]+\.(png|svg)$" "$listing" | head -1 || true)
+          fi
+        fi
+        if [ -z "$binpath" ] && [ "$kind" != singlebin ]; then
+          # nothing executable found: fall back to a non-doc file at the root
+          binname=$(grep -v '/$' "$listing" | grep -v '/' | grep -viP "$APP_FILE_EXCLUDE_RE" | head -1 | xargs -r basename 2>/dev/null || true)
+          kind="singlebin"; binpath=""
+          if [ -z "$binname" ]; then
+            binpath=$(grep -v '/$' "$listing" | grep -viP "$APP_FILE_EXCLUDE_RE" | head -1 || true)
+            binpath="${binpath#$top/}"; binname="$(basename "$binpath")"
+          fi
         fi
       fi
     fi
