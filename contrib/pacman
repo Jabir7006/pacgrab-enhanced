@@ -7,7 +7,10 @@
 # packages as the invoking user - checking GitHub, rebuilding outdated recipes
 # and updating the local [pacgrab] repo db - then hands the call to the real
 # pacman, which upgrades them in the same transaction as every other package.
-# Every other pacman invocation is exec'd untouched.
+# Every other pacman invocation is exec'd untouched - except removals
+# (`sudo pacman -Rns <pkg>`): after the real pacman succeeds, the removed
+# packages' pacgrab recipes, built artifacts and repo entries are cleaned up
+# as the invoking user (`pacgrab forget <pkgs...>`).
 #
 # Env overrides (mainly for testing):
 #   PACGRAB_REAL_PACMAN  real pacman binary   (default: /usr/bin/pacman)
@@ -43,6 +46,65 @@ is_sync_upgrade() {
     esac
   done
   [ "$sync" -eq 1 ] && [ "$upg" -eq 1 ]
+}
+
+# true when pacman was asked to remove packages (-R / --remove / -Rns ...)
+is_remove() {
+  local a flags c
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      --remove) return 0 ;;
+      --*) ;;
+      -?*)
+        flags=${a#-}
+        while [ -n "$flags" ]; do
+          c=${flags:0:1}; flags=${flags:1}
+          [ "$c" = R ] && return 0
+          case "$c" in b|c|r) break ;; esac
+        done
+        ;;
+    esac
+  done
+  return 1
+}
+
+# print the positional package targets of a remove invocation (skips flags
+# and the values of options that take one; handles `--` end-of-options)
+remove_targets() {
+  local a flags c end=0 skip=0
+  for a in "$@"; do
+    if [ "$skip" -eq 1 ]; then skip=0; continue; fi
+    if [ "$end" -eq 1 ]; then printf '%s\n' "$a"; continue; fi
+    case "$a" in
+      --) end=1 ;;
+      --dbpath|--root|--config|--cachedir|--gpgdir|--hookdir|--logfile|--arch|--overwrite|--assume-installed|--print-format) skip=1 ;;
+      --*) ;;
+      -?*)
+        flags=${a#-}
+        while [ -n "$flags" ]; do
+          c=${flags:0:1}; flags=${flags:1}
+          case "$c" in b|c|r) skip=1; break ;; esac
+        done ;;
+      *) printf '%s\n' "$a" ;;
+    esac
+  done
+}
+
+run_forget() {
+  local user="$1"; shift
+  local uhome base
+  uhome=$(getent passwd "$user" | cut -d: -f6)
+  [ -n "$uhome" ] || return 0
+  base="$PACGRAB_BASE"
+  if [ -z "$base" ] || [ "$base" = "@PACGRAB_BASE@" ]; then
+    base="$uhome/pacgrab-enhanced"
+  fi
+  [ -x "$base/pacgrab" ] || return 0
+  "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
+    XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
+    PACGRAB_BASE="$base" "$base/pacgrab" forget "$@" </dev/null || true
+  return 0
 }
 
 run_presync() {
@@ -87,9 +149,19 @@ run_presync() {
 }
 
 main() {
-  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] \
-     && is_sync_upgrade "$@"; then
-    run_presync "$SUDO_USER" || true
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    if is_sync_upgrade "$@"; then
+      run_presync "$SUDO_USER" || true
+    elif is_remove "$@"; then
+      local rc=0 targets
+      targets=$(remove_targets "$@")
+      "$PACGRAB_REAL_PACMAN" "$@" || rc=$?
+      if [ "$rc" -eq 0 ] && [ -n "$targets" ]; then
+        # shellcheck disable=SC2086
+        run_forget "$SUDO_USER" $targets || true
+      fi
+      exit "$rc"
+    fi
   fi
   exec "$PACGRAB_REAL_PACMAN" "$@"
 }

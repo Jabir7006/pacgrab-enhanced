@@ -101,7 +101,9 @@ pacgrab refresh [name]    regenerate a recipe from its URL; no name = check + re
 pacgrab pre-sync          check + rebuild outdated recipes into the repo db (no install, no sudo)
 pacgrab new <name> O/R    scaffold a recipe by hand from GitHub owner/repo
 pacgrab fix-conflicts [--yes] delete unowned /usr or /opt files blocking pacgrab installs
-pacgrab prune [--yes]     delete recipes for apps that are not installed
+pacgrab uninstall <name>  pacman -Rns a managed app + remove its recipe and built packages
+pacgrab forget <pkg ...>  clean up recipes/built packages of already-removed packages
+pacgrab prune [--yes]     delete recipes + built packages for apps that are not installed
 pacgrab clean [--cache]   delete build leftovers and partial downloads; --cache prunes unused sources
 pacgrab repo              regenerate the local pacman repo database
 pacgrab setup             one-time: create repo db + add [pacgrab] to /etc/pacman.conf
@@ -143,6 +145,21 @@ To remove the upgrade hooks:
 ```sh
 sudo pacgrab uninstall-hooks
 ```
+
+### Uninstall / cleanup
+
+```sh
+pacgrab uninstall skrin-bin            # sudo pacman -Rns + delete recipe, built package, repo entry
+pacgrab uninstall skrin-bin --keep-recipe  # keep the recipe
+```
+
+Removing with plain pacman works too: the `/usr/local/bin/pacman` wrapper runs
+`pacgrab forget <pkgs...>` as your user after a successful
+`sudo pacman -Rns <pkg>`, which drops that package's recipe directory, its
+built packages from the pool/PKGDEST and its repo db entry (packages that are
+still installed are never touched). `pacgrab prune --yes` does the same for
+every recipe whose packages are no longer installed, and `pacgrab forget <pkg>`
+cleans up a specific already-removed package.
 
 Pinned non-GitHub URLs have no version feed; update those by pasting the new
 link: `pacgrab <new-url>`.
