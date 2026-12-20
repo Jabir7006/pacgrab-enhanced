@@ -2589,7 +2589,7 @@ cmd_recipe() {
 }
 
 cmd_help() {
-  echo "pacgrab - paste a URL, get the app (~/pacgrab)"
+  echo "pacgrab - paste a URL, get the app (~/pacgrab-enhanced)"
   echo
   local cmds=(
     "<url>|install or update app from a link (GitHub release or direct download)"
