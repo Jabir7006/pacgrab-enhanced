@@ -189,9 +189,17 @@ or a direct download link:
 
 Two things worth calling out:
 
-- **GitHub auto-pick** — when resolving the latest release, pacgrab **prefers**
-  `.tar.gz` `.tgz` `.tar.xz` `.AppImage` `.deb` `.zip`, and skips ARM/aarch64,
-  macOS, Windows, `.exe`, source-only, and `.rpm` assets.
+- **GitHub asset picker** — when given a repo URL (`pacgrab https://github.com/owner/repo`),
+  pacgrab lists **every** release asset with its size and a short label, sorted
+  by recommendation for a low-end Arch Linux x86_64 machine, and marks the top
+  one `(recommended)`: native archives unpacked straight into place rank first
+  (`.tar.zst` > `.tar.gz`/`.tgz` > `.zip` > bare ELF > `.tar.xz`), then `.deb`
+  repacks, while `.AppImage` is penalised (FUSE mount + squashfs decompression
+  at every launch costs startup time and RAM); ARM/Windows/macOS/rpm/apk and
+  source/checksum files are listed at the bottom so nothing is hidden. Ties
+  prefer the smaller download. Enter picks the recommended asset, or type any
+  number to install that instead (`q` quits). Non-interactive runs (or
+  `PACGRAB_AUTO=1`) take the recommended asset automatically.
 - **Sniffing** — a file with no recognized extension isn't rejected: if `bsdtar`
   can list it, it's treated as a tarball; if the first bytes are `\x7fELF`, it's
   installed as a single binary (this is how `sonora-bin` and other bare-binary

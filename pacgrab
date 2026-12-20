@@ -38,6 +38,85 @@ sanitize_asset() {
 # single-quote-escape a list of values for a bash array in a PKGBUILD
 pkgsingle() { local s; for s in "$@"; do printf " '%s'" "${s//\'/\'\\\'\'}"; done; }
 
+# human-readable byte size for the asset picker
+human_size() {
+  local b="${1:-0}"
+  [[ "$b" =~ ^[0-9]+$ ]] || { printf '?'; return; }
+  if [ "$b" -ge 1048576 ]; then
+    printf '%d.%d MB' $((b / 1048576)) $(( (b % 1048576) * 10 / 1048576 ))
+  elif [ "$b" -ge 1024 ]; then
+    printf '%d KB' $((b / 1024))
+  else
+    printf '%d B' "$b"
+  fi
+}
+
+# Recommendation score for a GitHub release asset name (higher = better fit
+# for a LOW-END Arch Linux x86_64 laptop):
+#   - native archives unpacked straight to their install location are best
+#     (.tar.zst > .tar.gz/.tgz > .zip > bare ELF > .tar.xz)
+#   - .deb needs a repack step (same runtime, slightly slower install)
+#   - .AppImage is penalised: FUSE mount + squashfs decompression at every
+#     launch costs startup time and memory on a slow machine
+#   - ARM/macOS/Windows/rpm/apk/source/checksum files are not usable
+# Ties are broken by smaller download size, then GitHub's asset order.
+asset_score() {
+  local n="${1,,}" base=20 plat=0 score
+  case "$n" in
+    *.sha256|*.sha512|*.sha1|*.md5|*.sig|*.asc|*checksums*|*sha256sums*) printf '0'; return ;;
+  esac
+  if [[ "$n" =~ (^|[-_./])(source|sources|src|orig|srpm|srcpkg|snapshot)([-_.]|$) || "$n" =~ \.src\.rpm$ ]]; then
+    printf '1'; return
+  fi
+  if [[ "$n" =~ (^|[-_.])(arm|arm64|aarch64|darwin|macos|osx|windows|win32|win64)([-_.]|$) \
+       || "$n" =~ \.(exe|rpm|msi|apk|dmg|pkg|ipa|sh)$ ]]; then
+    printf '5'; return
+  fi
+  case "$n" in
+    *.tar.zst) base=300 ;;
+    *.tar.gz|*.tgz) base=290 ;;
+    *.zip) base=280 ;;
+    *.tar.bz2) base=250 ;;
+    *.tar.xz) base=240 ;;
+    *.deb) base=220 ;;
+    *.appimage) base=100 ;;
+    *.*) base=20 ;;
+    *) base=260 ;; # no extension: pacgrab sniffs a bare ELF -> straight to /usr/bin
+  esac
+  # explicit x86_64/amd64 is a better match than a generic "linux" asset
+  if [[ "$n" =~ (x86_64|amd64|x64) ]]; then plat=50
+  elif [[ "$n" =~ (linux|appimage) || "$n" =~ \.deb$ ]]; then plat=25
+  fi
+  score=$((base + plat))
+  # an archive with no platform tag at all may be sources/helpers: keep it
+  # below any platform-tagged package
+  if [ "$plat" -eq 0 ] && [ "$base" -ge 200 ]; then score=200; fi
+  printf '%s' "$score"
+}
+
+asset_label() { # $1=score $2=asset name $3=1 when it is the top recommendation
+  local n="${2,,}"
+  if [ "${3:-0}" = 1 ]; then printf '(recommended)'; return; fi
+  case "$1" in
+    0) printf '(checksum/signature)'; return ;;
+    1) printf '(source snapshot)'; return ;;
+  esac
+  if [ "$1" -le 30 ]; then
+    if [ "$1" -le 5 ]; then printf '(other platform/format)'; else printf '(other file)'; fi
+    return
+  fi
+  case "$n" in
+    *.appimage) printf '(AppImage - heavier runtime)' ;;
+    *.deb) printf '(deb repack, native runtime)' ;;
+    *.tar.xz|*.tar.bz2) printf '(archive, slower extraction)' ;;
+    *.tar.zst|*.tar.gz|*.tgz|*.zip)
+      if [[ "$n" =~ (linux|x86_64|amd64|x64) ]]; then printf '(native archive, fast)'
+      else printf '(archive, platform not specified)'; fi ;;
+    *.*) printf '(other file)' ;;
+    *) if [[ "$n" =~ (linux|x86_64|amd64) ]]; then printf '(bare binary)'; else printf '(other file)'; fi ;;
+  esac
+}
+
 # Release-asset names that are a source snapshot rather than an app. Packaging
 # one just unpacks sources into /opt - there is no binary in it - so every
 # "is there anything to grab?" filter drops these first. A project that only
@@ -1205,17 +1284,71 @@ cmd_add() {
     fi
     tag=$(printf '%s' "$json" | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
     [ -n "$tag" ] || die "no releases for $gh"
-    mapfile -t cands < <(printf '%s' "$json" | grep -oP '"browser_download_url":\s*"\K[^"]+')
-    aurl=$(printf '%s\n' "${cands[@]}" | grep -iP 'linux|x86_64|amd64|appimage|\.deb$' | grep -viP 'arm|aarch64|darwin|macos|windows|\.exe|\.rpm$|'"$SRC_ASSET_RE" | grep -iP '\.tar\.gz$|\.tgz$|\.tar\.xz$|\.AppImage$|\.deb$|\.zip$' | head -1 || true)
-    if [ -z "$aurl" ]; then
-      [ ${#cands[@]} -gt 0 ] || die "no downloadable asset in latest release"
-      # nothing arch-tagged: any asset can be it (projects that ship a plain
-      # "app-1.2.3.zip") - but never a source snapshot, that recipe would
-      # unpack sources into /opt instead of installing the app
-      aurl=$(printf '%s\n' "${cands[@]}" | grep -viP "$SRC_ASSET_RE" | head -1 || true)
-      [ -n "$aurl" ] || die "latest release only ships source snapshots: ${cands[*]}"
+    # Parse the release's assets (name, size, download URL) from the API JSON.
+    local -a an=() as=() au=()
+    local jname="" jsize="" lname lsize lurl
+    while IFS=$'\t' read -r lname lsize lurl; do
+      [ -n "$lname" ] && [ -n "$lurl" ] || continue
+      an+=("$lname"); as+=("${lsize:-0}"); au+=("$lurl")
+    done < <(printf '%s' "$json" | awk '
+      /"assets":[[:space:]]*\[/ { ina=1; next }
+      ina && /^  \]/ { ina=0; next }
+      ina && /^[[:space:]]*"name":[[:space:]]*"[^"]*"/ {
+        s=$0; sub(/^[[:space:]]*"name":[[:space:]]*"/, "", s); sub(/",?[[:space:]]*$/, "", s); nm=s; next
+      }
+      ina && /^[[:space:]]*"size":[[:space:]]*[0-9]+/ {
+        s=$0; sub(/^[[:space:]]*"size":[[:space:]]*/, "", s); sub(/,.*$/, "", s); sz=s; next
+      }
+      ina && /"browser_download_url":[[:space:]]*"[^"]*"/ {
+        s=$0; sub(/^.*"browser_download_url":[[:space:]]*"/, "", s); sub(/".*$/, "", s)
+        if (nm != "" && s != "") { print nm "\t" (sz == "" ? 0 : sz) "\t" s; nm=""; sz="" }
+      }
+    ')
+    [ ${#an[@]} -gt 0 ] || die "no downloadable asset in latest release"
+    # Score every asset, then order by score (recommended first), keeping the
+    # API's original order for ties.
+    local -a asc=() order=()
+    local i sc
+    for i in "${!an[@]}"; do
+      sc=$(asset_score "${an[$i]}")
+      asc+=("$sc")
+    done
+    mapfile -t order < <(for i in "${!an[@]}"; do
+      printf '%s\t%s\t%s\n' "${asc[$i]}" "${as[$i]}" "$i"
+    done | sort -k1,1nr -k2,2n -k3,3n | cut -f3)
+    echo "Available assets for $gh ($tag):" >&2
+    local pos=1 idx
+    for idx in "${order[@]}"; do
+      if [ "$pos" -eq 1 ]; then
+        printf '  %2d) %-46s %9s  %s\n' "$pos" "${an[$idx]}" "$(human_size "${as[$idx]}")" "$(asset_label "${asc[$idx]}" "${an[$idx]}" 1)" >&2
+      else
+        printf '  %2d) %-46s %9s  %s\n' "$pos" "${an[$idx]}" "$(human_size "${as[$idx]}")" "$(asset_label "${asc[$idx]}" "${an[$idx]}")" >&2
+      fi
+      pos=$((pos+1))
+    done
+    local rec_idx="${order[0]}"
+    local chosen_idx="$rec_idx" choice=""
+    if [ "${PACGRAB_AUTO:-0}" != 1 ] && (exec </dev/tty) 2>/dev/null; then
+      while true; do
+        printf 'Select asset [1-%d, Enter=1 recommended, q=quit]: ' "${#an[@]}" >&2
+        if ! read -r choice </dev/tty; then
+          printf '\n' >&2; choice=1; break
+        fi
+        case "$choice" in
+          '') choice=1; break ;;
+          q|Q|quit) die "aborted: nothing installed" ;;
+          *[!0-9]*) echo "invalid choice: $choice (enter a number)" >&2 ;;
+          *)
+            if [ "$choice" -ge 1 ] && [ "$choice" -le "${#an[@]}" ]; then break; fi
+            echo "out of range: $choice" >&2 ;;
+        esac
+      done
+      chosen_idx="${order[$((choice - 1))]}"
+    else
+      echo "non-interactive: choosing recommended asset ${an[$rec_idx]}" >&2
     fi
-    asset="${aurl##*/}"
+    aurl="${au[$chosen_idx]}"
+    asset="${an[$chosen_idx]}"
     echo "picked: $asset ($tag)"
     ver="${tag#v}"; ver="${ver//-/_}"
     ver=$(printf '%s' "$ver" | tr -cd 'A-Za-z0-9._+'); [ -n "$ver" ] || ver="1.0.0"
