@@ -2,7 +2,7 @@
 # pacgrab-tui.sh - Gum-based TUI for pacgrab (paste-URL installer)
 # Usage: pacgrab-tui.sh [status|menu]
 set -euo pipefail
-BASE="${AUR_LOCAL:-$HOME/pacgrab}"
+BASE="${PACGRAB_BASE:-${AUR_LOCAL:-$HOME/pacgrab-enhanced}}"
 PACGRAB="$BASE/pacgrab"
 # repo section name in /etc/pacman.conf + db file prefix (never "local" -
 # libalpm reserves that name; see the REPO_NAME comment in the pacgrab script)

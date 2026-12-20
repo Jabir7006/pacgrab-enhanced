@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # pacgrab - Gear Lever-like manager for local PKGBUILDs
-# Base: ~/pacgrab/<pkgname>/PKGBUILD
+# Base: ~/pacgrab-enhanced/<pkgname>/PKGBUILD
 # Usage: pacgrab <list|add|check|clean|repo|setup|...> [args]
 set -euo pipefail
 
-BASE="${AUR_LOCAL:-$HOME/pacgrab}"
+BASE="${PACGRAB_BASE:-${AUR_LOCAL:-$HOME/pacgrab-enhanced}}"
 # pacgrab's own repo: the [NAME] section in /etc/pacman.conf and the db file
 # prefix. It must NOT be "local" - libalpm reserves that name for the
 # installed-packages database, so a [local] section makes every `pacman -Sy`
 # fail with "database already registered" (verified against pacman/libalpm).
 REPO_NAME="pacgrab"
 DB="$BASE/$REPO_NAME.db.tar.gz"
-# raw mirror install.sh pulls from - timer-run also self-updates from here
-PG_RAW="${PACGRAB_RAW:-https://raw.githubusercontent.com/adior-enigmac/pacgrab/main}"
+# raw mirror install.sh pulls from - self-update also pulls from here
+PG_RAW="${PACGRAB_RAW:-https://raw.githubusercontent.com/Jabir7006/pacgrab-enhanced/main}"
 
 die() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "missing $1"; }

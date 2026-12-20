@@ -17,16 +17,16 @@ a `.deb`, or a bare binary — there is no Arch package for them. `pacgrab`
 bridges that gap: it wraps any of those into a real package backed by a local
 repo, so you get version tracking, dependency handling, clean upgrades and
 uninstalls — without hand-writing a PKGBUILD. It is just a local database of
-URL-fetched apps: every recipe lives in `~/pacgrab` and comes from a link you
+URL-fetched apps: every recipe lives in `~/pacgrab-enhanced` and comes from a link you
 paste.
 
 ## How it works
 
-Everything lives in a base directory (default `~/pacgrab`, override with
-`AUR_LOCAL`):
+Everything lives in a base directory (default `~/pacgrab-enhanced`, override with
+`PACGRAB_BASE`; `AUR_LOCAL` is still honoured for compatibility):
 
 ```
-~/pacgrab/
+~/pacgrab-enhanced/
 ├── pacgrab                 # this tool
 ├── pacgrab-tui.sh          # optional TUI
 ├── <pkgname>/              # one recipe dir per app (generated)
@@ -43,7 +43,7 @@ upgrades them, `pacman -R` removes them.
 ```
 [pacgrab]
 SigLevel = Optional TrustAll
-Server = file:///home/YOU/pacgrab
+Server = file:///home/YOU/pacgrab-enhanced
 ```
 
 ## Install
@@ -51,10 +51,10 @@ Server = file:///home/YOU/pacgrab
 One line, no git needed:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adior-enigmac/pacgrab/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Jabir7006/pacgrab-enhanced/main/install.sh | bash
 ```
 
-This downloads `pacgrab` and `pacgrab-tui.sh` into `~/pacgrab`, symlinks them
+This downloads `pacgrab` and `pacgrab-tui.sh` into `~/pacgrab-enhanced`, symlinks them
 into `~/.local/bin`, then runs **`pacgrab setup`**, which:
 
 - creates the local package pool + an empty `pacgrab.db`, and

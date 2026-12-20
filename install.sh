@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # pacgrab installer - no git required.
 #
-#   curl -fsSL https://raw.githubusercontent.com/adior-enigmac/pacgrab/main/install.sh | bash  # nosemgrep
+#   curl -fsSL https://raw.githubusercontent.com/Jabir7006/pacgrab-enhanced/main/install.sh | bash  # nosemgrep
 #
 # What it does:
-#   1. downloads pacgrab + pacgrab-tui.sh into the base dir (default ~/pacgrab)
+#   1. downloads pacgrab + pacgrab-tui.sh into the base dir (default ~/pacgrab-enhanced)
 #   2. symlinks them into ~/.local/bin so they are on PATH
 #   3. runs `pacgrab setup`: seeds the local repo db and appends the [pacgrab]
 #      section to /etc/pacman.conf (idempotent; asks for sudo once)
@@ -13,15 +13,16 @@
 #      `systemctl --user disable --now pacgrab-update.timer`)
 #
 # Env overrides:
-#   PREFIX     where to symlink the scripts  (default: ~/.local/bin)
-#   AUR_LOCAL  pacgrab base/repo dir         (default: ~/pacgrab)
+#   PREFIX      where to symlink the scripts  (default: ~/.local/bin)
+#   PACGRAB_BASE  pacgrab base/repo dir       (default: ~/pacgrab-enhanced)
+#   AUR_LOCAL   legacy name for PACGRAB_BASE
 set -euo pipefail
 
-REPO="adior-enigmac/pacgrab"
+REPO="Jabir7006/pacgrab-enhanced"
 BRANCH="main"
 RAW="https://raw.githubusercontent.com/$REPO/$BRANCH"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
-BASE="${AUR_LOCAL:-$HOME/pacgrab}"
+BASE="${PACGRAB_BASE:-${AUR_LOCAL:-$HOME/pacgrab-enhanced}}"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "error: missing $1" >&2; exit 1; }; }
 need curl
