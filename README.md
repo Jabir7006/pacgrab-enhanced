@@ -102,7 +102,7 @@ pacgrab pre-sync          check + rebuild outdated recipes into the repo db (no 
 pacgrab new <name> O/R    scaffold a recipe by hand from GitHub owner/repo
 pacgrab fix-conflicts [--yes] delete unowned /usr or /opt files blocking pacgrab installs
 pacgrab prune [--yes]     delete recipes for apps that are not installed
-pacgrab clean             delete build leftovers and partial downloads
+pacgrab clean [--cache]   delete build leftovers and partial downloads; --cache prunes unused sources
 pacgrab repo              regenerate the local pacman repo database
 pacgrab setup             one-time: create repo db + add [pacgrab] to /etc/pacman.conf
 ```
@@ -208,6 +208,10 @@ Two things worth calling out:
 - The repo section **must not** be named `local` — libalpm reserves that name for
   the installed-packages database. `pacgrab` uses `[pacgrab]`.
 - GitHub links autoupdate; other links install fine but you update them by pasting the new URL: `pacgrab <new-url>`.
+- Generated recipes pin `COMPRESSZST=(zstd -c -T0 -1 -)` and `!debug` so local
+  repacks stay fast on low-end machines (a local `file://` repo gains nothing
+  from level-9 compression). `pacgrab repo` prunes superseded builds from the
+  pool/PKGDEST, and GitHub API responses are cached for 4 h.
 
 ## License
 

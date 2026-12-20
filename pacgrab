@@ -314,14 +314,27 @@ cmd_build() { # $@=pkgnames
     # restores it), so point it at pacgrab's source cache - otherwise every
     # build re-downloads what cmd_add already fetched (134 MB for Lunar).
     local srcdest="${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}"
-    ( cd "$d" && SRCDEST="$srcdest" makepkg --printsrcinfo > .SRCINFO && SRCDEST="$srcdest" makepkg -scf --noconfirm ) || { echo "FAILED: $name"; fail=1; continue; }
+    ( cd "$d" && SRCDEST="$srcdest" makepkg --printsrcinfo > .SRCINFO && SRCDEST="$srcdest" nice -n 10 makepkg -scf --noconfirm ) || { echo "FAILED: $name"; fail=1; continue; }
     # purging files that block the install needs sudo; pre-sync runs
     # build-only (no install), so it is skipped there - the wrapper clears
     # conflicts as root before pacman starts the upgrade
     if [ "${PACGRAB_BUILD_ONLY:-0}" != 1 ]; then
       purge_conflicts "$d" || { echo "FAILED: $name (could not clear conflicts)"; fail=1; continue; }
     fi
-    mapfile -t outpkgs < <(cd "$d" && makepkg --packagelist 2>/dev/null)
+    # Artifact names are deterministic: <pkgname>-<pkgver>-<pkgrel>-<arch>.pkg.tar.*
+    # Glob them instead of spawning `makepkg --packagelist` (~1.7s on a slow CPU);
+    # fall back to it only when the glob finds nothing (e.g. split packages).
+    local cinfo cpns cpv
+    cinfo=$(pkg_info "$d"); cpns=${cinfo% *}; cpv=${cinfo##* }
+    outpkgs=()
+    for p in $cpns; do
+      for q in "$d/$p-$cpv"-*.pkg.tar.* "$PKGDEST_DIR/$p-$cpv"-*.pkg.tar.*; do
+        [ -f "$q" ] && outpkgs+=("$q")
+      done
+    done
+    if [ ${#outpkgs[@]} -eq 0 ]; then
+      mapfile -t outpkgs < <(cd "$d" && makepkg --packagelist 2>/dev/null)
+    fi
     if [ ${#outpkgs[@]} -eq 0 ]; then echo "FAILED: $name (no package produced)"; fail=1; continue; fi
     # PKGDEST may send artifacts to a cache dir - only install what exists
     realpkgs=()
@@ -349,18 +362,23 @@ cmd_build() { # $@=pkgnames
     else
       sudo pacman -U --noconfirm "${realpkgs[@]}" || { echo "FAILED: $name"; fail=1; continue; }
     fi
-    cmd_repo >/dev/null || true
   done
+  # reindex once per batch, not after every package (callers that loop pass
+  # PACGRAB_NO_REPO=1 and run cmd_repo themselves)
+  if [ "${PACGRAB_NO_REPO:-0}" != 1 ]; then cmd_repo >/dev/null || true; fi
   return $fail
 }
 
 cmd_build_all() {
+  export PACGRAB_NO_REPO=1
   for d in "$BASE"/*/; do
     [ -f "$d/PKGBUILD" ] || continue
     name=$(basename "$d")
     echo "=== $name ==="
     cmd_build "$name" || echo "FAILED: $name"
   done
+  unset PACGRAB_NO_REPO
+  cmd_repo >/dev/null || true
 }
 
 cmd_uninstall() { # uninstall <name> [--purge]: pacman -R it; source dir stays unless --purge
@@ -711,7 +729,8 @@ arch=('x86_64')
 url="https://github.com/$gh"
 license=('custom')
 depends=('hicolor-icon-theme')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 # EDIT: point to the real release asset, then run updpkgsums
 source=("\$pkgname-\$pkgver.tar.gz::https://github.com/$gh/releases/download/v\$pkgver/")
@@ -736,7 +755,41 @@ EOF
 
 PKGDEST_DIR="${PKGDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/pkg}"
 
+# Remove cached source files pacgrab itself downloaded (identified by their
+# .url sidecar) that no recipe references anymore. Shared SRCDEST entries
+# without a sidecar (paru/yay) are left untouched.
+clean_src_cache() {
+  local srcdest="${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}" f base removed=0
+  [ -d "$srcdest" ] || return 0
+  local -A keep=()
+  while IFS= read -r base; do
+    [ -n "$base" ] && keep["$base"]=1
+  done < <(bash -c 'for d in "$@"; do
+      [ -f "$d/PKGBUILD" ] || continue
+      ( source "$d/PKGBUILD" 2>/dev/null || exit 0
+        set -- "${source[@]}" "${source_x86_64[@]}" "${source_any[@]}"
+        for s in "$@"; do
+          [ -n "$s" ] || continue
+          case "$s" in
+            *::*) f="${s%%::*}" ;;
+            *) u="${s##*::}"; u="${u%%\?*}"; u="${u%%#*}"; f="${u##*/}" ;;
+          esac
+          [ -n "$f" ] && printf "%s\n" "$f"
+        done ) || true
+    done' _ "$BASE"/*/)
+  for f in "$srcdest"/*.url; do
+    [ -f "$f" ] || continue
+    base="${f##*/}"; base="${base%.url}"
+    [ -n "${keep[$base]:-}" ] && continue
+    if rm -f -- "$f" "$srcdest/$base" "$srcdest/$base.part" 2>/dev/null; then
+      removed=$((removed+1))
+    fi
+  done
+  echo "source cache: removed $removed unreferenced cached source(s)"
+}
+
 cmd_clean() {
+  local cache=0; [ "${1:-}" = "--cache" ] && cache=1
   # Publish any built artifacts into the POOL first: cmd_repo hardlinks them
   # into $BASE and indexes them in pacgrab.db. The pool must survive `clean` -
   # deleting it drops installed packages out of [$REPO_NAME], so pacman no
@@ -768,6 +821,7 @@ cmd_clean() {
   done
   rm -rf "${TMPDIR:-/tmp}"/pacgrab-add*
   rm -f "${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}"/*.part
+  if [ "$cache" -eq 1 ]; then clean_src_cache; fi
   echo "cleaned pacgrab dirs + /tmp. Cache kept at $PKGDEST_DIR ($(du -sh "$PKGDEST_DIR" 2>/dev/null | cut -f1))."
 }
 
@@ -787,6 +841,12 @@ cmd_repo() {
     f="$BASE/${p##*/}"
     if [ -n "${seen[$f]:-}" ]; then continue; fi
     seen[$f]=1
+    # skip incomplete/corrupt artifacts (e.g. a crashed makepkg leaves a
+    # truncated .pkg.tar.zst) - one bad file makes repo-add abort the whole db
+    if [ ! -s "$p" ] || ! bsdtar -tf "$p" .PKGINFO >/dev/null 2>&1; then
+      echo "warning: skipping invalid package $(basename "$p")" >&2
+      continue
+    fi
     if [ "$p" != "$f" ]; then
       ln -f "$p" "$f" 2>/dev/null || { rm -f "$f"; cp -p "$p" "$f" 2>/dev/null || continue; }
     fi
@@ -808,9 +868,13 @@ cmd_repo() {
     d="${d%/}"
     if [ -f "$d/PKGBUILD" ]; then names+=("${d##*/}"); fi
   done
+  # Longest recipe name first so `foo-bar` claims its own artifacts before
+  # the shorter `foo` prefix can match them.
+  local -a mnames=()
+  mapfile -t mnames < <(printf '%s\n' "${names[@]}" | awk '{print length, $0}' | sort -k1,1nr | cut -d' ' -f2-)
   for p in "${flat[@]}"; do
     b="${p##*/}"; n=""
-    for d in "${names[@]}"; do
+    for d in "${mnames[@]}"; do
       case "$b" in "$d"-*) n="$d"; break ;; esac
     done
     if [ -z "$n" ]; then
@@ -844,10 +908,34 @@ cmd_repo() {
   # are gone after the swap, so these are dangling
   rm -f ".new.$REPO_NAME"* 2>/dev/null || true
   rm -f "$REPO_NAME.db.tar.gz.old" "$REPO_NAME.files.tar.gz.old"
+  # Drop superseded builds of recipe-backed packages: the pool and PKGDEST
+  # otherwise keep every historical version forever (disk growth on small
+  # disks). Only files whose name starts with "<recipe>-<digit>" are touched,
+  # never a current artifact of any recipe.
+  local old oldbase rest pruned=0 brest
+  local -A keepbase=()
+  for n in "${names[@]}"; do
+    [ -n "${best[$n]:-}" ] && keepbase["${best[$n]##*/}"]=1
+  done
+  for n in "${names[@]}"; do
+    [ -n "${best[$n]:-}" ] || continue
+    brest="${best[$n]##*/}"; brest="${brest#"$n"-}"
+    case "$brest" in [0-9]*) ;; *) continue ;; esac
+    for old in "$BASE/$n"-*.pkg.tar.* "$PKGDEST_DIR/$n"-*.pkg.tar.*; do
+      [ -f "$old" ] || continue
+      oldbase="${old##*/}"
+      [ -n "${keepbase[$oldbase]:-}" ] && continue
+      rest="${oldbase#"$n"-}"
+      case "$rest" in [0-9]*) ;; *) continue ;; esac
+      case "$oldbase" in *-debug-*) continue ;; esac
+      if rm -f -- "$old" 2>/dev/null; then pruned=$((pruned+1)); fi
+    done
+  done
   # DownloadUser (default alpm) fetches these over file:// - cover pkgs linked
   # in from recipe dirs, which may have been built under a stricter umask
   chmod o+rX "$BASE"/* 2>/dev/null || true
   echo "repo updated: ${#newest[@]} package(s) (newest build per package). Add to /etc/pacman.conf:"
+  if [ "$pruned" -gt 0 ]; then echo "pruned $pruned superseded build(s)"; fi
   echo "  [$REPO_NAME]"
   echo '  SigLevel = Optional TrustAll'
   echo "  Server = file://$BASE"
@@ -1652,7 +1740,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('hicolor-icon-theme' 'gcc-libs' 'glibc')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 source=("$asset::$srcurl")
@@ -1690,6 +1779,7 @@ conflicts=($(pkgsingle "${pi_conf[@]}"))
 replaces=($(pkgsingle "${pi_repl[@]}"))
 $installline
 options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 _asset="${atmpl:-$asset}"
@@ -1717,7 +1807,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('hicolor-icon-theme' 'gcc-libs' 'glibc')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 source=("$asset::$srcurl"$iconsrc)
@@ -1743,7 +1834,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('hicolor-icon-theme' 'fuse2')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 source=("$asset::$srcurl"$iconsrc)
@@ -1773,7 +1865,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('hicolor-icon-theme'$(printf " '%s'" "${debdeps[@]}" | sed "s/ ''//"))
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 _asset="${atmpl:-$asset}"
@@ -1844,7 +1937,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('hicolor-icon-theme' 'gcc-libs' 'glibc')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 source=("$asset::$srcurl"$iconsrc)
@@ -1891,7 +1985,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('gcc-libs' 'glibc' 'hicolor-icon-theme')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 source=("$asset::$srcurl"$iconsrc)
@@ -1914,6 +2009,8 @@ pkgdesc="$binname cursor theme, local build ($prov)"
 arch=('any')
 url="$pageurl"
 license=($lic)
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
@@ -1937,7 +2034,8 @@ arch=('x86_64')
 url="$pageurl"
 license=($lic)
 depends=('gcc-libs' 'glibc')
-options=('!strip')
+options=('!strip' '!debug')
+COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl"
 source=("$asset::$srcurl"$iconsrc)
@@ -2336,6 +2434,7 @@ cmd_update() { # update <pkg>: github via API; floating direct URLs via re-resol
 
 cmd_update_all() { # bump+rebuild every _github package that is outdated
   local n=0 failed=()
+  export PACGRAB_NO_REPO=1
   for d in "$BASE"/*/; do
     [ -f "$d/PKGBUILD" ] || continue
     grep -q '^_github=' "$d/PKGBUILD" || continue
@@ -2353,6 +2452,7 @@ cmd_update_all() { # bump+rebuild every _github package that is outdated
       failed+=("$name")
     fi
   done
+  unset PACGRAB_NO_REPO
   cmd_repo >/dev/null 2>&1 || true
   echo "update run: $n checked, ${#failed[@]} failed${failed:+ (${failed[*]})}"
 }
@@ -2494,7 +2594,7 @@ cmd_help() {
     "prune [--yes]|delete recipes for apps that are not installed"
     "check|show which GitHub packages have updates"
     "new <name> O/R|scaffold a recipe by hand from GitHub owner/repo"
-    "clean|delete build leftovers and partial downloads"
+    "clean [--cache]|delete build leftovers and partial downloads; --cache prunes unused sources"
     "repo|regenerate the local pacman repo database"
     "setup|one-time: create repo db + add [pacgrab] to /etc/pacman.conf"
     "install-hooks|hook pacgrab pre-sync into sudo pacman -Syu and yay/paru -Syu"
@@ -2524,7 +2624,7 @@ case "${1:-help}" in
   pre-sync) shift; cmd_pre_sync "$@" ;;
   check) cmd_check ;;
   new) shift; cmd_new "$@" ;;
-  clean) cmd_clean ;;
+  clean) shift; cmd_clean "$@" ;;
   repo) cmd_repo ;;
   setup) cmd_setup ;;
   install-hooks) cmd_install_hooks ;;
