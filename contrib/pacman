@@ -14,12 +14,31 @@
 #
 # Env overrides (mainly for testing):
 #   PACGRAB_REAL_PACMAN  real pacman binary   (default: /usr/bin/pacman)
-#   PACGRAB_BASE         pacgrab base dir     (baked in at install time)
-#   PACGRAB_RUNUSER      privilege-dropper    (default: runuser)
+#   PACGRAB_CODE         pacgrab checkout dir   (baked in at install time)
+#   PACGRAB_BASE         pacgrab state dir     (baked in at install time)
+#   PACGRAB_RUNUSER      privilege-dropper     (default: runuser)
 
 PACGRAB_REAL_PACMAN="${PACGRAB_REAL_PACMAN:-/usr/bin/pacman}"
+PACGRAB_CODE="${PACGRAB_CODE:-@PACGRAB_CODE@}"
 PACGRAB_BASE="${PACGRAB_BASE:-@PACGRAB_BASE@}"
 PACGRAB_RUNUSER="${PACGRAB_RUNUSER:-runuser}"
+
+# Resolve the invoking user's home + pacgrab code/state dirs. Sets
+# R_USER_HOME / R_CODE / R_BASE for the caller.
+resolve_user_paths() {
+  local user="$1"
+  R_USER_HOME=$(getent passwd "$user" | cut -d: -f6)
+  [ -n "$R_USER_HOME" ] || return 1
+  R_CODE="$PACGRAB_CODE"
+  if [ -z "$R_CODE" ] || [ "$R_CODE" = "@PACGRAB_CODE@" ]; then
+    R_CODE="$R_USER_HOME/.local/share/pacgrab-code"
+  fi
+  R_BASE="$PACGRAB_BASE"
+  if [ -z "$R_BASE" ] || [ "$R_BASE" = "@PACGRAB_BASE@" ]; then
+    R_BASE="$R_USER_HOME/.local/share/pacgrab"
+  fi
+  return 0
+}
 
 # true when pacman was asked to sync AND sysupgrade (-Syu / -Syyu / -Su /
 # --sync --sysupgrade). Options taking a separate value (-b/-r/-c) stop the
@@ -93,46 +112,36 @@ remove_targets() {
 
 run_forget() {
   local user="$1"; shift
-  local uhome base
-  uhome=$(getent passwd "$user" | cut -d: -f6)
-  [ -n "$uhome" ] || return 0
-  base="$PACGRAB_BASE"
-  if [ -z "$base" ] || [ "$base" = "@PACGRAB_BASE@" ]; then
-    base="$uhome/pacgrab-enhanced"
-  fi
-  [ -x "$base/pacgrab" ] || return 0
-  "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
-    XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
-    PACGRAB_BASE="$base" "$base/pacgrab" forget "$@" </dev/null || true
+  local R_USER_HOME R_CODE R_BASE
+  resolve_user_paths "$user" || return 0
+  [ -x "$R_CODE/pacgrab" ] || return 0
+  "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$R_USER_HOME" \
+    XDG_CACHE_HOME="$R_USER_HOME/.cache" XDG_CONFIG_HOME="$R_USER_HOME/.config" \
+    PACGRAB_BASE="$R_BASE" "$R_CODE/pacgrab" forget "$@" </dev/null || true
   return 0
 }
 
 run_presync() {
-  local user="$1" uhome base
-  uhome=$(getent passwd "$user" | cut -d: -f6)
-  [ -n "$uhome" ] || return 0
-  base="$PACGRAB_BASE"
-  if [ -z "$base" ] || [ "$base" = "@PACGRAB_BASE@" ]; then
-    base="$uhome/pacgrab-enhanced"
-  fi
-  [ -x "$base/pacgrab" ] || return 0
+  local user="$1" R_USER_HOME R_CODE R_BASE
+  resolve_user_paths "$user" || return 0
+  [ -x "$R_CODE/pacgrab" ] || return 0
   echo "==> pacgrab: refreshing managed packages before the system upgrade"
   if (exec </dev/tty) 2>/dev/null; then
-    "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
-      XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
-      PACGRAB_BASE="$base" "$base/pacgrab" pre-sync </dev/tty || true
+    "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$R_USER_HOME" \
+      XDG_CACHE_HOME="$R_USER_HOME/.cache" XDG_CONFIG_HOME="$R_USER_HOME/.config" \
+      PACGRAB_BASE="$R_BASE" "$R_CODE/pacgrab" pre-sync </dev/tty || true
   else
-    "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
-      XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
-      PACGRAB_BASE="$base" "$base/pacgrab" pre-sync </dev/null || true
+    "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$R_USER_HOME" \
+      XDG_CACHE_HOME="$R_USER_HOME/.cache" XDG_CONFIG_HOME="$R_USER_HOME/.config" \
+      PACGRAB_BASE="$R_BASE" "$R_CODE/pacgrab" pre-sync </dev/null || true
   fi
   # We are root here and PKGBUILDs are user-writable: never run pacgrab
   # itself as root (it sources them). List conflicts as the invoking user,
   # then remove only the reported /usr or /opt paths right here.
   local conflicts f
-  conflicts=$("$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
-    XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
-    PACGRAB_BASE="$base" "$base/pacgrab" fix-conflicts --list \
+  conflicts=$("$PACGRAB_RUNUSER" -u "$user" -- env HOME="$R_USER_HOME" \
+    XDG_CACHE_HOME="$R_USER_HOME/.cache" XDG_CONFIG_HOME="$R_USER_HOME/.config" \
+    PACGRAB_BASE="$R_BASE" "$R_CODE/pacgrab" fix-conflicts --list \
     </dev/null 2>/dev/null || true)
   if [ -n "$conflicts" ]; then
     while IFS= read -r f; do

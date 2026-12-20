@@ -17,23 +17,27 @@ a `.deb`, or a bare binary — there is no Arch package for them. `pacgrab`
 bridges that gap: it wraps any of those into a real package backed by a local
 repo, so you get version tracking, dependency handling, clean upgrades and
 uninstalls — without hand-writing a PKGBUILD. It is just a local database of
-URL-fetched apps: every recipe lives in `~/pacgrab-enhanced` and comes from a link you
+URL-fetched apps: every recipe lives in `~/.local/share/pacgrab` and comes from a link you
 paste.
 
 ## How it works
 
-Everything lives in a base directory (default `~/pacgrab-enhanced`, override with
-`PACGRAB_BASE`; `AUR_LOCAL` is still honoured for compatibility):
+**Code and state are separate.** The code (`pacgrab`, `pacgrab-tui.sh`,
+`contrib/`) lives in whatever checkout/directory the script sits in — the
+script auto-detects it, or set `PACGRAB_CODE`. State (recipes, built packages,
+repo db) lives in a stable data directory, default
+`~/.local/share/pacgrab` (`PACGRAB_BASE`, or legacy `AUR_LOCAL`), so moving or
+re-cloning the code folder never breaks `/etc/pacman.conf`'s `Server` path or
+the pacman hook:
 
 ```
-~/pacgrab-enhanced/
-├── pacgrab                 # this tool
-├── pacgrab-tui.sh          # optional TUI
-├── <pkgname>/              # one recipe dir per app (generated)
+~/.local/share/pacgrab/          # state dir (PACGRAB_BASE)
+├── <pkgname>/                   # one recipe dir per app (generated)
 │   ├── PKGBUILD
 │   ├── .SRCINFO
-│   └── <pkgname>.desktop   # generated when the app ships none
-└── *.pkg.tar.zst           # the flat package "pool" served to pacman
+│   └── <pkgname>.desktop        # generated when the app ships none
+├── pacgrab.db -> pacgrab.db.tar.gz
+└── *.pkg.tar.zst                # the flat package "pool" served to pacman
 ```
 
 `pacgrab repo` indexes the pool into a local database (`pacgrab.db`) that you add
@@ -43,7 +47,7 @@ upgrades them, `pacman -R` removes them.
 ```
 [pacgrab]
 SigLevel = Optional TrustAll
-Server = file:///home/YOU/pacgrab-enhanced
+Server = file:///home/YOU/.local/share/pacgrab
 ```
 
 ## Install
@@ -54,11 +58,12 @@ One line, no git needed:
 curl -fsSL https://raw.githubusercontent.com/Jabir7006/pacgrab-enhanced/main/install.sh | bash
 ```
 
-This downloads `pacgrab` and `pacgrab-tui.sh` into `~/pacgrab-enhanced`, symlinks them
-into `~/.local/bin`, then runs **`pacgrab setup`**, which:
-
-- creates the local package pool + an empty `pacgrab.db`, and
-- appends the `[pacgrab]` section to `/etc/pacman.conf` (asks for `sudo` once).
+This downloads `pacgrab`, `pacgrab-tui.sh` and `contrib/` into
+`~/.local/share/pacgrab-code` (override with `PACGRAB_CODE`), symlinks the two
+scripts into `~/.local/bin`, then runs **`pacgrab setup`**, which seeds the
+state dir (`~/.local/share/pacgrab`, override with `PACGRAB_BASE`) and adds /
+updates the `[pacgrab]` section in `/etc/pacman.conf` (asks for `sudo`
+once). Moving the code dir afterwards is safe.
 
 It then runs **`pacgrab install-hooks`**, which installs:
 
@@ -76,14 +81,20 @@ sudo pacman -Sy
 
 ### Manual install
 
-Prefer to do it by hand? Copy the scripts wherever you like, then run setup:
+Prefer to do it by hand? From a checkout (so `contrib/` sits next to the
+scripts), symlink and run setup:
 
 ```sh
-install -Dm755 pacgrab        ~/.local/bin/pacgrab
-install -Dm755 pacgrab-tui.sh ~/.local/bin/pacgrab-tui.sh
-pacgrab setup                 # seeds the db + writes /etc/pacman.conf
+ln -sf "$PWD/pacgrab"        ~/.local/bin/pacgrab
+ln -sf "$PWD/pacgrab-tui.sh" ~/.local/bin/pacgrab-tui.sh
+pacgrab setup                 # seeds the state db + writes /etc/pacman.conf
+pacgrab install-hooks         # pacman wrapper + fish yay/paru hook
 sudo pacman -Sy
 ```
+
+If the `[pacgrab]` section already exists with an old `Server = file://...`
+path (e.g. the state directory was moved), `pacgrab setup` rewrites that line
+to the current `PACGRAB_BASE` automatically.
 
 If you'd rather edit `/etc/pacman.conf` yourself, `pacgrab repo` prints the
 exact block to paste.

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # pacgrab - Gear Lever-like manager for local PKGBUILDs
-# Base: ~/pacgrab-enhanced/<pkgname>/PKGBUILD
+# State (recipes, built packages, repo db): ~/.local/share/pacgrab/<pkgname>/PKGBUILD
 # Usage: pacgrab <list|add|check|clean|repo|setup|...> [args]
 set -euo pipefail
 
-BASE="${PACGRAB_BASE:-${AUR_LOCAL:-$HOME/pacgrab-enhanced}}"
+# Code (this script + contrib/) lives in whatever checkout/dir the script is
+# in; state (recipes, pool, repo db) lives in a stable XDG data dir so moving
+# the checkout never breaks /etc/pacman.conf's Server path or the pacman hook.
+SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+CODE_DIR="${PACGRAB_CODE:-$(dirname "$SCRIPT_PATH")}"
+BASE="${PACGRAB_BASE:-${AUR_LOCAL:-${XDG_DATA_HOME:-$HOME/.local/share}/pacgrab}}"
 # pacgrab's own repo: the [NAME] section in /etc/pacman.conf and the db file
 # prefix. It must NOT be "local" - libalpm reserves that name for the
 # installed-packages database, so a [local] section makes every `pacman -Sy`
@@ -1259,10 +1264,30 @@ cmd_setup() {
     if [ "$got" = "$want" ]; then
       echo "[$REPO_NAME] already present and correct in $conf"
     else
-      echo "WARNING: [$REPO_NAME] in $conf has a mismatched Server line:"
-      echo "         found: ${got:-<none>}"
-      echo "         want:  $want"
-      echo "         fix the block so 'pacgrab.db' resolves under $BASE."
+      # Stale Server path (state dir moved, new default, old AUR_LOCAL, botched
+      # edit): rewrite only our [pacgrab] section's Server line.
+      echo "[$REPO_NAME] in $conf has a stale Server line - updating it..."
+      echo "         old: ${got:-<none>}"
+      echo "         new: $want"
+      local tmpc
+      tmpc=$(mktemp "${TMPDIR:-/tmp}/pacgrab-conf-XXXXXX") || die "mktemp failed"
+      if ! awk -v s="[$REPO_NAME]" -v want="$want" '
+          $0 == s { insec = 1; print; next }
+          /^\[/ { if (insec && !done) { print want; done = 1 } insec = 0; print; next }
+          insec && /^Server[[:space:]]*=/ { if (!done) { print want; done = 1 } next }
+          { print }
+          END { if (insec && !done) print want }
+        ' "$conf" > "$tmpc"; then
+        rm -f "$tmpc"
+        die "could not rewrite $conf"
+      fi
+      if [ -w "$conf" ]; then
+        cat "$tmpc" > "$conf" || { rm -f "$tmpc"; die "could not write $conf"; }
+      else
+        sudo tee "$conf" < "$tmpc" >/dev/null || { rm -f "$tmpc"; die "could not write $conf (need sudo)"; }
+      fi
+      rm -f "$tmpc"
+      echo "updated [$REPO_NAME] Server line in $conf"
     fi
   else
     if grep -q '^\[local\]' "$conf" 2>/dev/null; then
@@ -1297,15 +1322,16 @@ cmd_setup() {
 # /usr/local/bin precedes /usr/bin in sudo's secure_path; an existing
 # non-pacgrab pacman there is never overwritten.
 cmd_install_hooks() {
-  local src="$BASE/contrib" bindir="${PACGRAB_BIN_DIR:-/usr/local/bin}"
+  local src="$CODE_DIR/contrib" bindir="${PACGRAB_BIN_DIR:-/usr/local/bin}"
   local wrapper="$src/pacman" fishhook="$src/fish/conf.d/pacgrab.fish"
-  [ -f "$wrapper" ] || die "missing $wrapper - is BASE=$BASE the pacgrab checkout?"
+  [ -f "$wrapper" ] || die "missing $wrapper - is CODE_DIR=$CODE_DIR the pacgrab checkout?"
   [ -f "$fishhook" ] || die "missing $fishhook"
   if [ -e "$bindir/pacman" ] && ! grep -q 'pacgrab-enhanced pre-sync wrapper' "$bindir/pacman" 2>/dev/null; then
     die "$bindir/pacman exists and is not the pacgrab wrapper - refusing to overwrite"
   fi
   local content tmp
   content=$(<"$wrapper")
+  content=${content//@PACGRAB_CODE@/$CODE_DIR}
   content=${content//@PACGRAB_BASE@/$BASE}
   tmp=$(mktemp "${TMPDIR:-/tmp}/pacgrab-pacman-XXXXXX") || return 1
   printf '%s\n' "$content" > "$tmp"
@@ -1337,11 +1363,19 @@ cmd_install_hooks() {
   else
     mkdir -p "$uhome/.config/fish/conf.d" 2>/dev/null || true
   fi
+  # render the fish hook with the actual code/state dirs baked in
+  local fish_content fish_tmp
+  fish_content=$(<"$fishhook")
+  fish_content=${fish_content//@PACGRAB_CODE@/$CODE_DIR}
+  fish_content=${fish_content//@PACGRAB_BASE@/$BASE}
+  fish_tmp=$(mktemp "${TMPDIR:-/tmp}/pacgrab-fish-XXXXXX") || return 1
+  printf '%s\n' "$fish_content" > "$fish_tmp"
   if [ -w "$(dirname "$dest")" ] || [ "$(id -u)" -eq 0 ]; then
-    install -Dm644 "$fishhook" "$dest" || die "could not install $dest"
+    install -Dm644 "$fish_tmp" "$dest" || { rm -f "$fish_tmp"; die "could not install $dest"; }
   else
-    sudo install -Dm644 "$fishhook" "$dest" || die "could not install $dest (need sudo)"
+    sudo install -Dm644 "$fish_tmp" "$dest" || { rm -f "$fish_tmp"; die "could not install $dest (need sudo)"; }
   fi
+  rm -f "$fish_tmp"
   if [ -n "$target_user" ]; then
     chown "$target_user" "$dest" 2>/dev/null || true
   fi
@@ -2840,8 +2874,12 @@ cmd_update_all() { # bump+rebuild every _github package that is outdated
   echo "update run: $n checked, ${#failed[@]} failed${failed:+ (${failed[*]})}"
 }
 
-cmd_self_update() { # fetch latest pacgrab + TUI into $BASE (manual command, best-effort)
+cmd_self_update() { # fetch latest pacgrab + TUI into $CODE_DIR (manual command, best-effort)
   local f tmp raw="$PG_RAW"
+  if [ ! -w "$CODE_DIR" ]; then
+    echo "self-update: $CODE_DIR is not writable - update your checkout manually" >&2
+    return 0
+  fi
   # raw.githubusercontent.com's CDN can keep serving a stale /main for minutes
   # after a push. Resolve HEAD via the API and fetch by commit sha instead -
   # sha URLs are immutable, so they are never stale. Fall back to /main offline.
@@ -2855,13 +2893,13 @@ cmd_self_update() { # fetch latest pacgrab + TUI into $BASE (manual command, bes
   fi
   for f in pacgrab pacgrab-tui.sh; do
     # temp + rename: the running script holds its old inode open, so curl-ing
-    # straight over $BASE/pacgrab would corrupt the live run
-    tmp=$(mktemp "$BASE/.selfupdate-XXXXXX") || continue
+    # straight over $CODE_DIR/pacgrab would corrupt the live run
+    tmp=$(mktemp "$CODE_DIR/.selfupdate-XXXXXX") || continue
     if curl -fsSL --max-time 60 "$raw/$f" -o "$tmp" && [ -s "$tmp" ]; then
-      if cmp -s "$tmp" "$BASE/$f" 2>/dev/null; then
+      if cmp -s "$tmp" "$CODE_DIR/$f" 2>/dev/null; then
         rm -f "$tmp" # already current - stay quiet in the log
       else
-        chmod 755 "$tmp" && mv "$tmp" "$BASE/$f" && echo "self-update: $f updated" \
+        chmod 755 "$tmp" && mv "$tmp" "$CODE_DIR/$f" && echo "self-update: $f updated" \
           || { rm -f "$tmp"; echo "self-update: could not install $f" >&2; }
       fi
     else
@@ -2963,7 +3001,7 @@ cmd_recipe() {
 }
 
 cmd_help() {
-  echo "pacgrab - paste a URL, get the app (~/pacgrab-enhanced)"
+  echo "pacgrab - paste a URL, get the app (state: $BASE)"
   echo
   local cmds=(
     "<url>|install or update app from a link (GitHub release or direct download; --all lists unsupported assets too)"

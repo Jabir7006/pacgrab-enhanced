@@ -29,15 +29,25 @@ function __pacgrab_issyu --description 'true if args request pacman sync + sysup
 end
 
 function __pacgrab_pre_sync --description 'run pacgrab pre-sync (build-only repo refresh)'
+    set -l code $PACGRAB_CODE
+    if test -z "$code"
+        set code @PACGRAB_CODE@
+    end
+    if test "$code" = '@PACGRAB_CODE@'
+        set code $HOME/.local/share/pacgrab-code
+    end
     set -l base $PACGRAB_BASE
     if test -z "$base"
         set base $AUR_LOCAL
     end
     if test -z "$base"
-        set base $HOME/pacgrab-enhanced
+        set base @PACGRAB_BASE@
     end
-    if test -x "$base/pacgrab"
-        "$base/pacgrab" pre-sync
+    if test "$base" = '@PACGRAB_BASE@'
+        set base $HOME/.local/share/pacgrab
+    end
+    if test -x "$code/pacgrab"
+        env PACGRAB_BASE="$base" "$code/pacgrab" pre-sync
     end
 end
 

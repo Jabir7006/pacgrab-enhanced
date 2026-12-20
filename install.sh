@@ -4,50 +4,57 @@
 #   curl -fsSL https://raw.githubusercontent.com/Jabir7006/pacgrab-enhanced/main/install.sh | bash  # nosemgrep
 #
 # What it does:
-#   1. downloads pacgrab + pacgrab-tui.sh into the base dir (default ~/pacgrab-enhanced)
-#   2. symlinks them into ~/.local/bin so they are on PATH
-#   3. runs `pacgrab setup`: seeds the local repo db and appends the [pacgrab]
-#      section to /etc/pacman.conf (idempotent; asks for sudo once)
-#   4. no background timer - pacgrab packages are refreshed before a system
-#      upgrade (sudo pacman -Syu / yay -Syu)
+#   1. downloads pacgrab, pacgrab-tui.sh and the contrib hooks into the code
+#      dir (default ~/.local/share/pacgrab-code)
+#   2. symlinks pacgrab + pacgrab-tui.sh into ~/.local/bin so they are on PATH
+#   3. runs `pacgrab setup`: seeds the local repo db in the state dir (default
+#      ~/.local/share/pacgrab) and writes the [pacgrab] section in
+#      /etc/pacman.conf (idempotent; asks for sudo once)
+#   4. installs the upgrade/removal hooks (pacman wrapper + fish yay/paru hook)
+#      so packages refresh on sudo pacman -Syu / yay -Syu and clean up on remove
+#
+# Code and state are separate: moving the code checkout never breaks the
+# pacman repo Server path or the hooks.
 #
 # Env overrides:
-#   PREFIX      where to symlink the scripts  (default: ~/.local/bin)
-#   PACGRAB_BASE  pacgrab base/repo dir       (default: ~/pacgrab-enhanced)
-#   AUR_LOCAL   legacy name for PACGRAB_BASE
+#   PREFIX        where to symlink the scripts  (default: ~/.local/bin)
+#   PACGRAB_CODE  pacgrab code checkout dir     (default: ~/.local/share/pacgrab-code)
+#   PACGRAB_BASE  pacgrab state/repo dir        (default: ~/.local/share/pacgrab)
+#   AUR_LOCAL     legacy name for PACGRAB_BASE
 set -euo pipefail
 
 REPO="Jabir7006/pacgrab-enhanced"
 BRANCH="main"
 RAW="https://raw.githubusercontent.com/$REPO/$BRANCH"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
-BASE="${PACGRAB_BASE:-${AUR_LOCAL:-$HOME/pacgrab-enhanced}}"
+CODE="${PACGRAB_CODE:-${XDG_DATA_HOME:-$HOME/.local/share}/pacgrab-code}"
+BASE="${PACGRAB_BASE:-${AUR_LOCAL:-${XDG_DATA_HOME:-$HOME/.local/share}/pacgrab}}"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "error: missing $1" >&2; exit 1; }; }
 need curl
 
-echo "installing pacgrab -> $BASE"
-mkdir -p "$BASE" "$PREFIX"
+echo "installing pacgrab code -> $CODE (state: $BASE)"
+mkdir -p "$CODE" "$BASE" "$PREFIX"
 
-# download the two scripts; -f fails on HTTP error, -L follows redirects
-for f in pacgrab pacgrab-tui.sh; do
+# download scripts + contrib hooks; -f fails on HTTP error, -L follows redirects
+for f in pacgrab pacgrab-tui.sh contrib/pacman contrib/fish/conf.d/pacgrab.fish; do
   echo "  fetching $f"
-  curl -fsSL "$RAW/$f" -o "$BASE/$f"
+  mkdir -p "$CODE/$(dirname "$f")"
+  curl -fsSL "$RAW/$f" -o "$CODE/$f"
 done
-chmod +x "$BASE/pacgrab" "$BASE/pacgrab-tui.sh"
+chmod +x "$CODE/pacgrab" "$CODE/pacgrab-tui.sh" "$CODE/contrib/pacman"
 
-# symlink into PREFIX (idempotent) so updates to $BASE are picked up immediately
+# symlink into PREFIX (idempotent) so updates to $CODE are picked up immediately
 for f in pacgrab pacgrab-tui.sh; do
-  ln -sf "$BASE/$f" "$PREFIX/$f"
+  ln -sf "$CODE/$f" "$PREFIX/$f"
 done
 echo "symlinked into $PREFIX"
 
-# seed the repo db + wire up /etc/pacman.conf
-"$BASE/pacgrab" setup
+# seed the state repo db + wire up /etc/pacman.conf
+"$CODE/pacgrab" setup
 
-# install the upgrade hooks (pacman wrapper + fish yay/paru hook) so
-# pacgrab-managed packages refresh on sudo pacman -Syu / yay -Syu
-"$BASE/pacgrab" install-hooks || echo "note: upgrade hooks not installed - run: sudo $BASE/pacgrab install-hooks"
+# install the upgrade/removal hooks (pacman wrapper + fish yay/paru hook)
+"$CODE/pacgrab" install-hooks || echo "note: hooks not installed - run: sudo $CODE/pacgrab install-hooks"
 
 echo
 echo "done. next steps:"
