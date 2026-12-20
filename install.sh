@@ -45,6 +45,10 @@ echo "symlinked into $PREFIX"
 # seed the repo db + wire up /etc/pacman.conf
 "$BASE/pacgrab" setup
 
+# install the upgrade hooks (pacman wrapper + fish yay/paru hook) so
+# pacgrab-managed packages refresh on sudo pacman -Syu / yay -Syu
+"$BASE/pacgrab" install-hooks || echo "note: upgrade hooks not installed - run: sudo $BASE/pacgrab install-hooks"
+
 echo
 echo "done. next steps:"
 echo "  sudo pacman -Sy                     # sync so the [pacgrab] repo is known"

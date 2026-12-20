@@ -60,8 +60,15 @@ into `~/.local/bin`, then runs **`pacgrab setup`**, which:
 - creates the local package pool + an empty `pacgrab.db`, and
 - appends the `[pacgrab]` section to `/etc/pacman.conf` (asks for `sudo` once).
 
-Both steps are **idempotent** — re-running `pacgrab setup` is safe and won't
-duplicate the config block. When it finishes, sync so pacman picks the repo up:
+It then runs **`pacgrab install-hooks`**, which installs:
+
+- `/usr/local/bin/pacman` — a thin wrapper that refreshes pacgrab packages
+  before `sudo pacman -Syu` (see [Updates](#updates)), and
+- `~/.config/fish/conf.d/pacgrab.fish` — the same refresh before
+  `yay -Syu` / `paru -Syu` in fish.
+
+Both steps are **idempotent** — re-running them is safe and won't duplicate the
+config block. When it finishes, sync so pacman picks the repo up:
 
 ```sh
 sudo pacman -Sy
@@ -109,17 +116,36 @@ pacgrab https://github.com/owner/repo/releases/download/v1.2.3/app-linux-x86_64.
 ### Updates
 
 There is no background timer. GitHub-backed recipes are checked and rebuilt
-only when you ask for it:
+when you run a system upgrade:
+
+```sh
+sudo pacman -Syu   # /usr/local/bin/pacman runs `pacgrab pre-sync` first
+yay -Syu           # fish hook runs `pacgrab pre-sync` first
+paru -Syu          # same
+```
+
+`pre-sync` runs as your user (no sudo), checks GitHub, bumps + rebuilds only
+the outdated recipes and updates the local `[pacgrab]` repo database. Then the
+real pacman (or yay/paru) syncs the databases and upgrades the pacgrab
+packages in the **same transaction** as every other package. It is debounced
+(60 s) so a nested call (yay → sudo pacman) does nothing the second time, and
+a network failure never blocks the system upgrade.
+
+Run the same check by hand any time:
 
 ```sh
 pacgrab pre-sync  # check GitHub, bump + rebuild outdated recipes into the repo db (build-only)
-pacgrab refresh   # same as pre-sync, forced
+pacgrab refresh   # same as pre-sync, forced (no 60 s debounce)
 ```
 
-`pre-sync` never installs anything and never needs sudo: it publishes the new
-packages to the local `[pacgrab]` repo database so the next `pacman -Syu`
-picks them up like any other upgrade. It is debounced (60 s) so running it
-twice in one upgrade does nothing the second time.
+To remove the upgrade hooks:
+
+```sh
+sudo pacgrab uninstall-hooks
+```
+
+Pinned non-GitHub URLs have no version feed; update those by pasting the new
+link: `pacgrab <new-url>`.
 
 ### The TUI
 
@@ -174,7 +200,8 @@ Two things worth calling out:
 ## Requirements
 
 - Arch Linux with `pacman` + `makepkg` (`base-devel`)
-- `curl`, `bsdtar`; `gum` for the TUI
+- `curl`, `bsdtar`; `runuser` (util-linux) for the pacman hook; `fish` for the
+  optional yay/paru hook; `gum` for the TUI
 
 ## Notes
 

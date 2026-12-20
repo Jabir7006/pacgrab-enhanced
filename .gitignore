@@ -1,6 +1,6 @@
 # pacgrab tracks ONLY the tool itself.
 #
-# This directory is the tool's live BASE (~/pacgrab): it holds the scripts
+# This directory is the tool's live BASE (~/pacgrab-enhanced): it holds the scripts
 # plus every generated recipe, built package, downloaded source and repo
 # database. All of that is state the tool (re)creates, so it is ignored by
 # default and only the files explicitly whitelisted below are tracked.
@@ -16,3 +16,11 @@
 !pacgrab
 !pacgrab-tui.sh
 !install.sh
+!contrib/
+contrib/*
+!contrib/pacman
+!contrib/fish/
+contrib/fish/*
+!contrib/fish/conf.d/
+contrib/fish/conf.d/*
+!contrib/fish/conf.d/pacgrab.fish

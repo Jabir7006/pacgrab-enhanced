@@ -887,6 +887,93 @@ cmd_setup() {
   return 0
 }
 
+# install-hooks / uninstall-hooks: wire pacgrab into system upgrades.
+# - /usr/local/bin/pacman wrapper: on `sudo pacman -Syu` it runs `pre-sync`
+#   as the invoking user (so new packages are in the [pacgrab] db before
+#   pacman syncs repos) and clears unowned conflicting files as root.
+# - fish conf.d hook: same pre-sync before `yay -Syu` / `paru -Syu`.
+# /usr/local/bin precedes /usr/bin in sudo's secure_path; an existing
+# non-pacgrab pacman there is never overwritten.
+cmd_install_hooks() {
+  local src="$BASE/contrib" bindir="${PACGRAB_BIN_DIR:-/usr/local/bin}"
+  local wrapper="$src/pacman" fishhook="$src/fish/conf.d/pacgrab.fish"
+  [ -f "$wrapper" ] || die "missing $wrapper - is BASE=$BASE the pacgrab checkout?"
+  [ -f "$fishhook" ] || die "missing $fishhook"
+  if [ -e "$bindir/pacman" ] && ! grep -q 'pacgrab-enhanced pre-sync wrapper' "$bindir/pacman" 2>/dev/null; then
+    die "$bindir/pacman exists and is not the pacgrab wrapper - refusing to overwrite"
+  fi
+  local content tmp
+  content=$(<"$wrapper")
+  content=${content//@PACGRAB_BASE@/$BASE}
+  tmp=$(mktemp "${TMPDIR:-/tmp}/pacgrab-pacman-XXXXXX") || return 1
+  printf '%s\n' "$content" > "$tmp"
+  chmod 755 "$tmp"
+  mkdir -p "$bindir" 2>/dev/null || true
+  if [ -w "$bindir" ] || [ "$(id -u)" -eq 0 ]; then
+    install -Dm755 "$tmp" "$bindir/pacman" || { rm -f "$tmp"; die "could not install $bindir/pacman"; }
+  else
+    sudo install -Dm755 "$tmp" "$bindir/pacman" || { rm -f "$tmp"; die "could not install $bindir/pacman (need sudo)"; }
+  fi
+  rm -f "$tmp"
+  echo "installed $bindir/pacman (pre-sync on sudo pacman -Syu)"
+  # Under sudo target the invoking user's home; otherwise $HOME (override
+  # PACGRAB_HOOK_HOME for sandboxed installs/tests).
+  local target_user="" uhome dest
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    target_user="$SUDO_USER"
+    uhome=$(getent passwd "$target_user" | cut -d: -f6)
+  else
+    uhome="${PACGRAB_HOOK_HOME:-$HOME}"
+  fi
+  if [ -z "$uhome" ]; then
+    echo "note: cannot resolve user home - skipped fish hook" >&2
+    return 0
+  fi
+  dest="$uhome/.config/fish/conf.d/pacgrab.fish"
+  if [ -n "$target_user" ] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "$target_user" -- mkdir -p "$uhome/.config/fish/conf.d" 2>/dev/null || true
+  else
+    mkdir -p "$uhome/.config/fish/conf.d" 2>/dev/null || true
+  fi
+  if [ -w "$(dirname "$dest")" ] || [ "$(id -u)" -eq 0 ]; then
+    install -Dm644 "$fishhook" "$dest" || die "could not install $dest"
+  else
+    sudo install -Dm644 "$fishhook" "$dest" || die "could not install $dest (need sudo)"
+  fi
+  if [ -n "$target_user" ]; then
+    chown "$target_user" "$dest" 2>/dev/null || true
+  fi
+  echo "installed $dest (pre-sync before yay -Syu / paru -Syu)"
+  echo "note: fish picks the hook up in new shells"
+  return 0
+}
+
+cmd_uninstall_hooks() {
+  local bindir="${PACGRAB_BIN_DIR:-/usr/local/bin}"
+  local target_user="" uhome dest removed=0
+  if [ -f "$bindir/pacman" ] && grep -q 'pacgrab-enhanced pre-sync wrapper' "$bindir/pacman" 2>/dev/null; then
+    if [ -w "$bindir" ] || [ "$(id -u)" -eq 0 ]; then rm -f "$bindir/pacman" || true
+    else sudo rm -f "$bindir/pacman" || true; fi
+    echo "removed $bindir/pacman"; removed=1
+  elif [ -e "$bindir/pacman" ]; then
+    echo "note: $bindir/pacman is not the pacgrab wrapper - left alone"
+  fi
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    target_user="$SUDO_USER"
+    uhome=$(getent passwd "$target_user" | cut -d: -f6)
+  else
+    uhome="${PACGRAB_HOOK_HOME:-$HOME}"
+  fi
+  dest="$uhome/.config/fish/conf.d/pacgrab.fish"
+  if [ -n "$uhome" ] && [ -f "$dest" ]; then
+    if [ -w "$dest" ] || [ "$(id -u)" -eq 0 ]; then rm -f "$dest" || true
+    else sudo rm -f "$dest" || true; fi
+    echo "removed $dest"; removed=1
+  fi
+  [ "$removed" -eq 1 ] || echo "no pacgrab hooks installed"
+  return 0
+}
+
 # Paste a release URL (GitHub or any direct download) -> installs the app.
 # GitHub URLs also register for autoupdates. Generic URLs install fine but bump manually.
 # usage: install <url> [pkgname] [--no-build]
@@ -2243,6 +2330,8 @@ cmd_help() {
     "clean|delete build leftovers and partial downloads"
     "repo|regenerate the local pacman repo database"
     "setup|one-time: create repo db + add [pacgrab] to /etc/pacman.conf"
+    "install-hooks|hook pacgrab pre-sync into sudo pacman -Syu and yay/paru -Syu"
+    "uninstall-hooks|remove the pacman wrapper and fish upgrade hook"
     "self-update|update pacgrab + TUI from GitHub"
   )
   local w=0 c t
@@ -2269,6 +2358,8 @@ case "${1:-help}" in
   clean) cmd_clean ;;
   repo) cmd_repo ;;
   setup) cmd_setup ;;
+  install-hooks) cmd_install_hooks ;;
+  uninstall-hooks) cmd_uninstall_hooks ;;
   self-update) cmd_self_update ;;
   *) cmd_help; exit 1;;
 esac

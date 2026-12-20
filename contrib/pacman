@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# pacgrab-enhanced pre-sync wrapper for pacman.
+#
+# Installed at /usr/local/bin/pacman by `pacgrab install-hooks` (which comes
+# before /usr/bin in sudo's secure_path). On a system upgrade
+# (`sudo pacman -Syu`, `-Syyu`, `-Su`, ...) it first refreshes pacgrab-managed
+# packages as the invoking user - checking GitHub, rebuilding outdated recipes
+# and updating the local [pacgrab] repo db - then hands the call to the real
+# pacman, which upgrades them in the same transaction as every other package.
+# Every other pacman invocation is exec'd untouched.
+#
+# Env overrides (mainly for testing):
+#   PACGRAB_REAL_PACMAN  real pacman binary   (default: /usr/bin/pacman)
+#   PACGRAB_BASE         pacgrab base dir     (baked in at install time)
+#   PACGRAB_RUNUSER      privilege-dropper    (default: runuser)
+
+PACGRAB_REAL_PACMAN="${PACGRAB_REAL_PACMAN:-/usr/bin/pacman}"
+PACGRAB_BASE="${PACGRAB_BASE:-@PACGRAB_BASE@}"
+PACGRAB_RUNUSER="${PACGRAB_RUNUSER:-runuser}"
+
+# true when pacman was asked to sync AND sysupgrade (-Syu / -Syyu / -Su /
+# --sync --sysupgrade). Options taking a separate value (-b/-r/-c) stop the
+# short-flag scan so their value is never read as flags.
+is_sync_upgrade() {
+  local a flags c sync=0 upg=0
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      --sync) sync=1 ;;
+      --sysupgrade) upg=1 ;;
+      --*) ;;
+      -?*)
+        flags=${a#-}
+        while [ -n "$flags" ]; do
+          c=${flags:0:1}; flags=${flags:1}
+          case "$c" in
+            S) sync=1 ;;
+            u) upg=1 ;;
+            b|c|r) break ;; # option takes a value: rest of the token is not flags
+          esac
+        done
+        ;;
+    esac
+  done
+  [ "$sync" -eq 1 ] && [ "$upg" -eq 1 ]
+}
+
+run_presync() {
+  local user="$1" uhome base
+  uhome=$(getent passwd "$user" | cut -d: -f6)
+  [ -n "$uhome" ] || return 0
+  base="$PACGRAB_BASE"
+  if [ -z "$base" ] || [ "$base" = "@PACGRAB_BASE@" ]; then
+    base="$uhome/pacgrab-enhanced"
+  fi
+  [ -x "$base/pacgrab" ] || return 0
+  echo "==> pacgrab: refreshing managed packages before the system upgrade"
+  if (exec </dev/tty) 2>/dev/null; then
+    "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
+      XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
+      PACGRAB_BASE="$base" "$base/pacgrab" pre-sync </dev/tty || true
+  else
+    "$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
+      XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
+      PACGRAB_BASE="$base" "$base/pacgrab" pre-sync </dev/null || true
+  fi
+  # We are root here: clear unowned files that would abort pacman with
+  # "exists in filesystem" (fix-conflicts skips sudo when already root).
+  env HOME="$uhome" XDG_CACHE_HOME="$uhome/.cache" \
+    PACGRAB_BASE="$base" "$base/pacgrab" fix-conflicts --yes \
+    </dev/null >/dev/null 2>&1 || true
+  return 0
+}
+
+main() {
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] \
+     && is_sync_upgrade "$@"; then
+    run_presync "$SUDO_USER" || true
+  fi
+  exec "$PACGRAB_REAL_PACMAN" "$@"
+}
+
+# allow tests to source this file for is_sync_upgrade/run_presync
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
