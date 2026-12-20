@@ -1195,10 +1195,14 @@ cmd_add() {
     else srcurl="https://github.com/$gh/releases/download/\$pkgver/$atmpl"; fi
   elif [[ "$url" =~ github\.com/([^/]+/[^/]+?)(/.*)?$ ]]; then
     gh="${BASH_REMATCH[1]}"
+    # accept clone-style URLs: github.com/owner/repo.git[ /]
+    gh="${gh%/}"; gh="${gh%.git}"; gh="${gh%/}"
     [[ "$gh" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "unsupported GitHub repository '$gh'"
     echo "resolving latest release for $gh..."
     local json
-    json=$(gh_latest_json "$gh" force) || die "GitHub API failed"
+    if ! json=$(gh_latest_json "$gh" force); then
+      die "could not fetch latest release for $gh (check the repo name/network, or the repo may not publish GitHub Releases - paste a direct asset URL instead)"
+    fi
     tag=$(printf '%s' "$json" | grep -oP '"tag_name":\s*"\K[^"]+' | head -1 || true)
     [ -n "$tag" ] || die "no releases for $gh"
     mapfile -t cands < <(printf '%s' "$json" | grep -oP '"browser_download_url":\s*"\K[^"]+')
