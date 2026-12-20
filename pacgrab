@@ -537,7 +537,10 @@ cmd_forget() { # forget <pkgname...>: drop recipes + built packages of removed p
     echo "forgot $rec (recipe + built package removed)"
     removed_any=1
   done
-  if [ "$removed_any" -eq 1 ]; then refresh_repo_after_removal; fi
+  if [ "$removed_any" -eq 1 ]; then
+    refresh_repo_after_removal
+    clean_src_cache || true
+  fi
   return 0
 }
 
@@ -2533,6 +2536,7 @@ cmd_prune() { # remove recipe dirs for packages that are not installed
   fi
   for name in "${dead[@]}"; do remove_recipe_artifacts "$BASE/$name"; done
   refresh_repo_after_removal
+  clean_src_cache || true
   echo "pruned ${#dead[@]}."
 }
 
