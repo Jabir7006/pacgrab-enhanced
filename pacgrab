@@ -2072,12 +2072,13 @@ EOF
   fi
 }
 
-cmd_fix_conflicts() { # [--yes]: remove unowned files that any pacgrab package would install
-  local yes=0
+cmd_fix_conflicts() { # [--yes|--list]: remove (or list) unowned files pacgrab packages would install
+  local yes=0 list=0
   case "${1:-}" in
     --yes|-y) yes=1 ;;
+    --list) list=1 ;;
     '') ;;
-    *) die "usage: $0 fix-conflicts [--yes]" ;;
+    *) die "usage: $0 fix-conflicts [--yes|--list]" ;;
   esac
   local d p f removed=0 skipped=0 i
   local -a victims=() owners=()
@@ -2097,6 +2098,10 @@ cmd_fix_conflicts() { # [--yes]: remove unowned files that any pacgrab package w
       done < <(conflicts_of "$p")
     done < <(built_pkgs "$d")
   done
+  if [ "$list" -eq 1 ]; then
+    [ ${#victims[@]} -gt 0 ] && printf '%s\n' "${victims[@]}"
+    return 0
+  fi
   if [ ${#victims[@]} -eq 0 ]; then
     echo "fix-conflicts: removed 0 orphaned file(s)${skipped:+, $skipped refused}."
     return 0
@@ -2595,6 +2600,7 @@ cmd_help() {
     "refresh [name]|regenerate a recipe from its URL; no name = check + rebuild all outdated"
     "pre-sync|check + rebuild outdated recipes into the repo db (used before pacman -Syu)"
     "fix-conflicts [--yes]|delete unowned /usr or /opt files that would block pacgrab installs"
+    "fix-conflicts --list|print those paths without deleting (used by the pacman hook)"
     "prune [--yes]|delete recipes for apps that are not installed"
     "check|show which GitHub packages have updates"
     "new <name> O/R|scaffold a recipe by hand from GitHub owner/repo"

@@ -64,11 +64,25 @@ run_presync() {
       XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
       PACGRAB_BASE="$base" "$base/pacgrab" pre-sync </dev/null || true
   fi
-  # We are root here: clear unowned files that would abort pacman with
-  # "exists in filesystem" (fix-conflicts skips sudo when already root).
-  env HOME="$uhome" XDG_CACHE_HOME="$uhome/.cache" \
-    PACGRAB_BASE="$base" "$base/pacgrab" fix-conflicts --yes \
-    </dev/null >/dev/null 2>&1 || true
+  # We are root here and PKGBUILDs are user-writable: never run pacgrab
+  # itself as root (it sources them). List conflicts as the invoking user,
+  # then remove only the reported /usr or /opt paths right here.
+  local conflicts f
+  conflicts=$("$PACGRAB_RUNUSER" -u "$user" -- env HOME="$uhome" \
+    XDG_CACHE_HOME="$uhome/.cache" XDG_CONFIG_HOME="$uhome/.config" \
+    PACGRAB_BASE="$base" "$base/pacgrab" fix-conflicts --list \
+    </dev/null 2>/dev/null || true)
+  if [ -n "$conflicts" ]; then
+    while IFS= read -r f; do
+      case "$f" in
+        /usr/*|/opt/*) ;;
+        *) continue ;;
+      esac
+      case "$f" in *..*) continue ;; esac
+      { [ -f "$f" ] || [ -L "$f" ]; } || continue
+      rm -f -- "$f" || true
+    done <<< "$conflicts"
+  fi
   return 0
 }
 
