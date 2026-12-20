@@ -17,6 +17,27 @@ PG_RAW="${PACGRAB_RAW:-https://raw.githubusercontent.com/Jabir7006/pacgrab-enhan
 die() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "missing $1"; }
 
+# Escape a value for interpolation inside a double-quoted string in a
+# generated PKGBUILD (which is later sourced by bash / makepkg).
+dq() {
+  local s="$1"
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//\$/\\\$}; s=${s//\`/\\\`}
+  printf '%s' "$s"
+}
+# Sanitize a package/binary token: only [A-Za-z0-9@._+-] survive.
+safe_token() { printf '%s' "${1//[^A-Za-z0-9@._+-]/_}"; }
+# Sanitize a downloaded asset filename: no slashes, no shell metacharacters,
+# no leading-dash files - an asset name is untrusted input from the URL /
+# GitHub release and ends up in cache paths and generated PKGBUILDs.
+sanitize_asset() {
+  local s="$1"
+  s=${s//[^A-Za-z0-9@._+~-]/_}
+  case "$s" in ''|.|..) s="asset" ;; esac
+  printf '%s' "$s"
+}
+# single-quote-escape a list of values for a bash array in a PKGBUILD
+pkgsingle() { local s; for s in "$@"; do printf " '%s'" "${s//\'/\'\\\'\'}"; done; }
+
 # Release-asset names that are a source snapshot rather than an app. Packaging
 # one just unpacks sources into /opt - there is no binary in it - so every
 # "is there anything to grab?" filter drops these first. A project that only
@@ -332,12 +353,12 @@ refresh_sums() {
     [ $# -gt 0 ] || set -- "${source_any[@]}"
     for s in "$@"; do
       [ -n "$s" ] || continue
-      u="${s##*::}"; u=$(eval echo "\"$u\"")
+      u="${s##*::}"
       case "$u" in *icon.png|*icon.svg) continue;; *://*) ;; *) continue;; esac
       # the name half of "name::url" is what makepkg calls the file - it can
       # differ from the URL basename (renames, $pkgver templates)
       case "$s" in
-        *::*) f="${s%%::*}"; f=$(eval echo "\"$f\"") ;;
+        *::*) f="${s%%::*}" ;;
         *) b="${u%%\?*}"; b="${b%%#*}"; f="${b##*/}" ;;
       esac
       printf "%s\t%s\n" "$f" "$u"
@@ -404,7 +425,7 @@ bump_url() {
     [ $# -gt 0 ] || set -- "${source_any[@]}"
     for s in "$@"; do
       [ -n "$s" ] || continue
-      u="${s##*::}"; u=$(eval echo "\"$u\"")
+      u="${s##*::}"
       case "$u" in *icon.png|*icon.svg) continue;; *://*) echo "$u"; break;; esac
     done' _ "$d") || die "cannot determine current URL for $name"
   [ -n "$oldurl" ] || die "no downloadable source in $d/PKGBUILD"
@@ -602,6 +623,9 @@ cmd_edit() {
 cmd_new() { # new <pkgname-bin> OWNER/REPO
   [ $# -eq 2 ] || die "usage: $0 new <pkgname-bin> OWNER/REPO"
   name="$1"; gh="$2"
+  [ "$(safe_token "$name")" = "$name" ] || die "invalid package name '$name' (letters, digits and @._+- only)"
+  case "$name" in .*|-*) die "invalid package name '$name'" ;; esac
+  [[ "$gh" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "invalid GitHub repository '$gh' (OWNER/REPO)"
   d="$BASE/$name"
   [ -e "$d" ] && die "$d exists"
   mkdir -p "$d"
@@ -983,11 +1007,23 @@ cmd_add() {
   [ -n "$url" ] || die "usage: $0 install <url> [pkgname] [--no-build]"
   if [ "$force_name" = "--no-build" ]; then force_name=""; nobuild=1; fi
   if [ "${3:-}" = "--no-build" ]; then nobuild=1; fi
+  # URLs are written into generated PKGBUILDs (double-quoted) and sed/grep
+  # patterns; reject characters that could break out of either.
+  case "$url" in
+    *$'\n'*|*$'\r'*|*'"'*|*'`'*|*'$'*|*'\\'*) die "unsupported character in URL: $url" ;;
+  esac
+  if [ -n "$force_name" ]; then
+    local fn_safe; fn_safe=$(safe_token "$force_name")
+    [ "$fn_safe" = "$force_name" ] || die "invalid package name '$force_name' (letters, digits and @._+- only)"
+    case "$fn_safe" in .*|-*) die "invalid package name '$force_name'" ;; esac
+  fi
 
   local gh="" tag="" asset aurl ver srcurl eff=""
   if [[ "$url" =~ github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/(.+)$ ]]; then
     gh="${BASH_REMATCH[1]}"; tag="${BASH_REMATCH[2]}"; asset="${BASH_REMATCH[3]}"; aurl="$url"
+    [[ "$gh" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "unsupported GitHub repository '$gh'"
     ver="${tag#v}"; ver="${ver//-/_}"
+    ver=$(printf '%s' "$ver" | tr -cd 'A-Za-z0-9._+'); [ -n "$ver" ] || ver="1.0.0"
     # ${pkgver} must be braced: $pkgver_ followed by an identifier char parses
     # as ONE name ($pkgver_amd64), unset under set -u - openidea's source line
     # died as "pkgver_amd64: unbound variable". It rides in a variable because
@@ -999,6 +1035,7 @@ cmd_add() {
     else srcurl="https://github.com/$gh/releases/download/\$pkgver/$atmpl"; fi
   elif [[ "$url" =~ github\.com/([^/]+/[^/]+?)(/.*)?$ ]]; then
     gh="${BASH_REMATCH[1]}"
+    [[ "$gh" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "unsupported GitHub repository '$gh'"
     echo "resolving latest release for $gh..."
     local json
     json=$(curl -fsSL "https://api.github.com/repos/$gh/releases/latest") || die "GitHub API failed"
@@ -1017,6 +1054,7 @@ cmd_add() {
     asset="${aurl##*/}"
     echo "picked: $asset ($tag)"
     ver="${tag#v}"; ver="${ver//-/_}"
+    ver=$(printf '%s' "$ver" | tr -cd 'A-Za-z0-9._+'); [ -n "$ver" ] || ver="1.0.0"
     # ${pkgver} must be braced: $pkgver_ followed by an identifier char parses
     # as ONE name ($pkgver_amd64), unset under set -u - openidea's source line
     # died as "pkgver_amd64: unbound variable". It rides in a variable because
@@ -1037,7 +1075,9 @@ cmd_add() {
   else
     die "not an http(s) URL: $url"
   fi
-  asset=$(printf '%b' "${asset//%/\\x}") # decode %20 etc. into real characters
+  # decode %20 etc. and sanitize: the name is untrusted (URL path / release
+  # asset name) and becomes a cache filename + a generated PKGBUILD value
+  asset=$(sanitize_asset "$(printf '%b' "${asset//%/\\x}")")
   # default pkgname from asset: strip version, arch, extension, then -bin
   # (asset/ver may be refined after download for generic URLs; see below)
   local srcdest="${SRCDEST:-${XDG_CACHE_HOME:-$HOME/.cache}/makepkg/src}"
@@ -1051,7 +1091,7 @@ cmd_add() {
     local effbase="${eff%%\?*}"; effbase="${effbase##*/}"
     effbase=$(printf '%b' "${effbase//%/\\x}") # decode %20 etc.
     if [[ "$effbase" =~ \.(tar\.gz|tgz|tar\.xz|tar\.zst|tar\.bz2|zip|deb|AppImage|rpm)$ ]]; then
-      asset="$effbase"
+      asset=$(sanitize_asset "$effbase")
       ver=$(printf '%s' "$eff" | grep -oP '\d+\.\d+(\.\d+){0,3}' | head -1 || true)
       [ -n "$ver" ] || ver="1.0.0"
     fi
@@ -1064,7 +1104,7 @@ cmd_add() {
     for twin in "$srcdest"/*; do
       [ -f "$twin" ] || continue
       tb="${twin##*/}"
-      if [ "$(printf '%b' "${tb//%/\\x}")" = "$asset" ]; then
+      if [ "$(sanitize_asset "$(printf '%b' "${tb//%/\\x}")")" = "$asset" ]; then
         echo "reusing cached twin $tb"
         cp -a "$twin" "$final"
         [ -f "$twin.url" ] && cp -a "$twin.url" "$final.url"
@@ -1116,8 +1156,8 @@ cmd_add() {
   # its first member is .BUILDINFO, so the tarball heuristics below would `cd .BUILDINFO`
   # and the name parser would read "-1-x86_64" as part of the name (twindesk-bin-1-bin).
   # Take name/deps/license from its .PKGINFO and repack the payload as-is.
-  local pkginfo="" pi_name="" pi_desc="" pi_lic=""
-  local -a pi_deps=() pi_opt=() pi_prov=() pi_conf=() pi_repl=()
+  local pkginfo="" pi_name="" pi_desc=""
+  local -a pi_lics=() pi_deps=() pi_opt=() pi_prov=() pi_conf=() pi_repl=()
   if [[ "$asset" =~ \.pkg\.tar(\.(zst|xz|gz|bz2|lz4|lzo|lrz|Z))?$ ]]; then
     pkginfo=$(bsdtar -xOf "$tmp/$asset" .PKGINFO 2>/dev/null || true)
     [ -n "$pkginfo" ] || die "$asset looks like an Arch package but has no .PKGINFO"
@@ -1128,7 +1168,7 @@ cmd_add() {
       case "$k" in
         pkgname) pi_name="$v" ;;
         pkgdesc) pi_desc="$v" ;;
-        license) pi_lic="${pi_lic:+$pi_lic }'$v'" ;;
+        license) pi_lics+=("$v") ;;
         depend) pi_deps+=("$v") ;;
         optdepend) pi_opt+=("$v") ;;
         provides) pi_prov+=("$v") ;;
@@ -1142,15 +1182,16 @@ cmd_add() {
   stem="${stem%.tar.gz}"; stem="${stem%.tgz}"; stem="${stem%.tar.xz}"; stem="${stem%.zip}"; stem="${stem%.deb}"; stem="${stem%.AppImage}"
   stem="${stem//-/_}"; stem="${stem//$ver/}" # remove version if embedded
   stem=$(printf '%s' "$stem" | sed -E 's/[-_]+(linux|x86_64|amd64|aarch64|arm64|unknown|musl|darwin|windows|apple|pc|static|gnu).*//I; s/[-_]+v$//I; s/[-_.]+$//; s/[-_[:space:]]+/-/g')
-  stem=$(printf '%s' "$stem" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9@._+-]/-/g; s/-+/-/g')
   fi
+  # sanitize both the asset-derived and .PKGINFO-derived stems
+  stem=$(printf '%s' "$stem" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9@._+-]/-/g; s/^[-._]+//; s/-+/-/g')
   [ -n "$stem" ] || stem="app"
   name="${force_name:-${stem}-bin}"
   local d="$BASE/$name"
   # same app switching to an upstream .pkg.tar.* (twindesk-bin: deb repack 2.4.0 ->
   # pkg 3.0.0): the old recipe can't fetch the new asset, so regenerate it instead
   # of rebuilding the stale one. The old PKGBUILD is kept as PKGBUILD.prev.
-  if [ -n "$pkginfo" ] && [ -f "$d/PKGBUILD" ] && ! grep -q "^_pacgrab_url=\"$aurl\"\$" "$d/PKGBUILD"; then
+  if [ -n "$pkginfo" ] && [ -f "$d/PKGBUILD" ] && ! grep -qxF -- "_pacgrab_url=\"$aurl\"" "$d/PKGBUILD"; then
     echo "$d exists for a different asset - regenerating recipe (old one: PKGBUILD.prev)"
     mv -f "$d/PKGBUILD" "$d/PKGBUILD.prev"
     rm -f "$d"/*.desktop "$d"/*.install
@@ -1163,7 +1204,7 @@ cmd_add() {
       existing_url=$(bash -c 'source "$1/PKGBUILD" 2>/dev/null || exit 1
         set -- "${source[@]}"; [ $# -gt 0 ] || set -- "${source_x86_64[@]}"
         for s in "$@"; do [ -n "$s" ] || continue
-          u="${s##*::}"; u=$(eval echo "\"$u\"")
+          u="${s##*::}"
           case "$u" in *icon.png|*icon.svg) continue;; *://*) echo "$u"; break;; esac
         done' _ "$d" || true)
     fi
@@ -1184,7 +1225,7 @@ cmd_add() {
 
   echo "inspecting..."
   local listing="$tmp/listing.txt"
-  local kind="unknown" top="" binname="" binpath="" desktop="" icon_rel="" icon_full="" usrroot=""
+  local kind="unknown" top="" binname="" binpath="" desktop="" icon_rel="" icon_full="" usrroot="" desk_src=""
   local -a debdeps=()
   : > "$listing" # deb/appimage list no archive, but the greps below still run
   if [ -n "$pkginfo" ]; then
@@ -1354,6 +1395,8 @@ cmd_add() {
     fi # bsdtar listable
   fi
   [ -n "$binname" ] || binname="$stem"
+  binname=$(safe_token "$binname")
+  case "$binname" in ''|.|..|-*) binname="$stem" ;; esac
   # display name for .desktop: Title Case, dashes -> spaces
   local display; display=$(printf '%s' "$binname" | tr '-' ' ' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) substr($i,2)}1' | sed -E 's/\bIde\b/IDE/g; s/\bHd\b/HD/g; s/\b4k\b/4K/g; s/\b3d\b/3D/g; s/\bTv\b/TV/g; s/\bApi\b/API/g')
   echo "layout: $kind, launcher: ${binpath:-$binname}"
@@ -1376,8 +1419,9 @@ cmd_add() {
       if [ -n "$pick" ] && curl -fsSL -o "$tmp/repoicon.${pick##*.}" "https://raw.githubusercontent.com/$gh/HEAD/$pick" 2>/dev/null; then
         local ifn="icon.${pick##*.}" isum; isum=$(sha256sum "$tmp/repoicon.${pick##*.}" | cut -d' ' -f1)
         cp -a "$tmp/repoicon.${pick##*.}" "$srcdest/$ifn" 2>/dev/null || true
+        local pick_q; pick_q=$(dq "$pick")
         iconsrc="$iconsrc
-        \"$ifn::https://raw.githubusercontent.com/$gh/HEAD/$pick\""
+        \"$ifn::https://raw.githubusercontent.com/$gh/HEAD/$pick_q\""
         iconsum="$iconsum
             '$isum'"
         if [[ "$ifn" == *.svg ]]; then
@@ -1421,9 +1465,10 @@ cmd_add() {
         # extract by FULL path first: the runtime's pattern * does not cross
         # '/', so a basename would only match top-level art; fall back to the
         # basename for icons that really sit at the root of the squashfs.
-        iconinst="  ./\"$asset\" --appimage-extract '$ipat' >/dev/null 2>&1 || true
-  [ -f \"squashfs-root/$ipat\" ] || .\"$asset\" --appimage-extract '$ibase' >/dev/null 2>&1 || true
-  install -Dm644 \"squashfs-root/$ipat\" \"\$pkgdir/$idest\" 2>/dev/null || install -Dm644 \"squashfs-root/$ibase\" \"\$pkgdir/$idest\" 2>/dev/null || true
+        local ipat_q ibase_q; ipat_q=$(dq "$ipat"); ibase_q=$(dq "$ibase")
+        iconinst="  ./\"$asset\" --appimage-extract \"$ipat_q\" >/dev/null 2>&1 || true
+  [ -f \"squashfs-root/$ipat_q\" ] || .\"$asset\" --appimage-extract \"$ibase_q\" >/dev/null 2>&1 || true
+  install -Dm644 \"squashfs-root/$ipat_q\" \"\$pkgdir/$idest\" 2>/dev/null || install -Dm644 \"squashfs-root/$ibase_q\" \"\$pkgdir/$idest\" 2>/dev/null || true
   sed -i \"s|^Icon=.*|Icon=$binname|\" \"\$pkgdir/usr/share/applications/$binname.desktop\" 2>/dev/null || true"
         echo "icon: $icon_rel -> $idest"
         ;;
@@ -1442,7 +1487,8 @@ cmd_add() {
     [ -z "$topdesk" ] && topdesk=$(grep -oP "^[^/]+\.desktop$" "$listing" | head -1 || true)
   fi
   # .desktop handling (except deb/appimage which do their own)
-  local desk_install=""
+  local desk_install="" icon_full_q desk_src_q
+  icon_full_q=$(dq "$icon_full")
   if [[ "$kind" != deb && "$kind" != appimage && "$kind" != cursortheme && "$kind" != pacpkg ]]; then
     local icon_entry="$binname"
     if [ -n "$icon_rel" ]; then
@@ -1454,12 +1500,13 @@ cmd_add() {
     if [[ "$kind" != singlebin && "$kind" != rawbin && "$kind" != deb && "$kind" != appimage ]]; then
       desk_src="${topdesk##*/}"
     fi
+    desk_src_q=$(dq "$desk_src")
     if [[ "$kind" == singlebin && -n "$icon_full" ]]; then
       local isize; isize=$(printf '%s' "$icon_full" | grep -oP '\d+x\d+' | head -1 || true)
       if [ -z "$isize" ]; then
         [[ "$icon_full" == *.svg ]] && isize="scalable" || isize="256x256"
       fi
-      icon_install="  install -Dm644 \"$icon_full\" \"\$pkgdir/usr/share/icons/hicolor/$isize/apps/$binname.${icon_full##*.}\""
+      icon_install="  install -Dm644 \"$icon_full_q\" \"\$pkgdir/usr/share/icons/hicolor/$isize/apps/$binname.${icon_full##*.}\""
       icon_entry="$binname"
     fi
     # terminal apps need Terminal=true or launchers (rofi etc.) open nothing.
@@ -1495,7 +1542,7 @@ cmd_add() {
       rm -f "$probe"
     fi
     if [ -n "$topdesk" ]; then
-      desk_install="  install -Dm644 \"$desk_src\" \"\$pkgdir/usr/share/applications/$binname.desktop\"
+      desk_install="  install -Dm644 \"$desk_src_q\" \"\$pkgdir/usr/share/applications/$binname.desktop\"
   sed -i \"s|^Exec=.*|Exec=/usr/bin/$binname|\" \"\$pkgdir/usr/share/applications/$binname.desktop\""
       if [[ "$icon_entry" == /* ]]; then
         desk_install="$desk_install
@@ -1514,6 +1561,12 @@ EOF
       desk_install="  install -Dm644 \"\$startdir/$binname.desktop\" \"\$pkgdir/usr/share/applications/$binname.desktop\""
     fi
   fi
+
+  # Paths below come from archive member names / URLs (untrusted): escape
+  # them for double-quoted shell strings in the generated PKGBUILD.
+  local top_q usrroot_q binpath_q binpath_or_q
+  top_q=$(dq "$top"); usrroot_q=$(dq "$usrroot"); binpath_q=$(dq "$binpath")
+  binpath_or_q=$(dq "${binpath:-$binname}")
 
   case "$kind" in
     usrtree) # archive carries a finished usr/ hierarchy -> copy it verbatim
@@ -1534,19 +1587,19 @@ source=("$asset::$srcurl")
 sha256sums=('$sum')
 
 package() {
-  cp -a "$usrroot" "\$pkgdir/"
+  cp -a "$usrroot_q" "\$pkgdir/"
 $desk_install
 }
 EOF
       ;;
     pacpkg) # upstream-built Arch package -> repack its payload unchanged
-      local installline="" descq
-      q() { local s; for s in "$@"; do printf " '%s'" "${s//\'/\'\\\'\'}"; done; }
+      local installline="" descq lic_q
       # pacman runs .INSTALL hooks from the package: carry them over
       if grep -qx '\.INSTALL' "$listing"; then
         bsdtar -xOf "$tmp/$asset" .INSTALL > "$d/$name.install"
         installline="install=$name.install"
       fi
+      if [ ${#pi_lics[@]} -gt 0 ]; then lic_q=$(pkgsingle "${pi_lics[@]}"); else lic_q=" 'custom'"; fi
       descq=${pi_desc:-$binname local build ($prov)}
       descq=${descq//\\/\\\\}; descq=${descq//\"/\\\"}; descq=${descq//\$/\\\$}; descq=${descq//\`/\\\`}
       cat > "$d/PKGBUILD" <<EOF
@@ -1557,12 +1610,12 @@ pkgrel=1
 pkgdesc="$descq (pacgrab repack)"
 arch=('x86_64')
 url="$pageurl"
-license=(${pi_lic:-custom})
-depends=($(q "${pi_deps[@]}"))
-optdepends=($(q "${pi_opt[@]}"))
-provides=($(q "${pi_prov[@]}"))
-conflicts=($(q "${pi_conf[@]}"))
-replaces=($(q "${pi_repl[@]}"))
+license=($lic_q)
+depends=($(pkgsingle "${pi_deps[@]}"))
+optdepends=($(pkgsingle "${pi_opt[@]}"))
+provides=($(pkgsingle "${pi_prov[@]}"))
+conflicts=($(pkgsingle "${pi_conf[@]}"))
+replaces=($(pkgsingle "${pi_repl[@]}"))
 $installline
 options=('!strip' '!debug')
 _github="$gh"
@@ -1599,7 +1652,7 @@ source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
 package() {
-  cd "$top"
+  cd "$top_q"
   install -Dm755 bin/$binname -t "\$pkgdir/usr/bin/"
   cp -a share "\$pkgdir/usr/"
 $desk_install
@@ -1726,7 +1779,7 @@ source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
 package() {
-  cd "$top"
+  cd "$top_q"
   install -dm755 "\$pkgdir/opt/$name" "\$pkgdir/usr/bin"
   cp -a * "\$pkgdir/opt/$name/"
   # safety net: never symlink a non-executable (e.g. a D-Bus .service or .desktop
@@ -1734,7 +1787,7 @@ package() {
   # Embed the path found while inspecting the archive. Escaping this as
   # "\$binpath" leaves it empty at package time, where the generic fallback
   # can pick an executable postinst.sh (Discord Canary's reloads AppArmor).
-  _launch="$binpath"
+  _launch="$binpath_q"
   if [ ! -f "\$_launch" ] || [ ! -x "\$_launch" ]; then
     _cand=\$(find . -maxdepth 3 -type f -executable \
              \\( -name "$binname" -o -name "$binname.bin" -o -name "$stem" \\) 2>/dev/null | head -1)
@@ -1819,7 +1872,7 @@ source=("$asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
 package() {
-  install -Dm755 "${binpath:-$binname}" "\$pkgdir/opt/$name/$binname"
+  install -Dm755 "$binpath_or_q" "\$pkgdir/opt/$name/$binname"
   install -dm755 "\$pkgdir/usr/bin"
   ln -s "/opt/$name/$binname" "\$pkgdir/usr/bin/$binname"
 $desk_install
@@ -1918,7 +1971,7 @@ cmd_refresh() { # refresh [name]: regenerate a recipe from its URL; no name = ch
     [ $# -gt 0 ] || set -- "${source_any[@]}"
     for s in "$@"; do
       [ -n "$s" ] || continue
-      u="${s##*::}"; u=$(eval echo "\"$u\"")
+      u="${s##*::}"
       # *://* not http*: VCS sources start with "git+", which an anchored http*
       # rejected - every git recipe died as "no downloadable source"
       case "$u" in *icon.png|*icon.svg) continue;; *://*) echo "$u"; break;; esac
@@ -2111,7 +2164,7 @@ cmd_update() { # update <pkg>: github via API; floating direct URLs via re-resol
       [ $# -gt 0 ] || set -- "${source_any[@]}"
       for s in "$@"; do
         [ -n "$s" ] || continue
-        u="${s##*::}"; u=$(eval echo "\"$u\"")
+        u="${s##*::}"
         # not http*: VCS sources are "git+https://..." - an anchored http* match
         # rejected every git recipe and died with "no downloadable source"
         case "$u" in *icon.png|*icon.svg) continue;; *://*) echo "$u"; break;; esac
@@ -2341,6 +2394,8 @@ cmd_help() {
   echo "Paste a new URL to install, or paste an updated URL for an existing app to bump + rebuild."
 }
 
+# PACGRAB_LIB_ONLY=1 sources the functions without running a command (tests)
+if [ "${PACGRAB_LIB_ONLY:-0}" != 1 ]; then
 case "${1:-help}" in
   help|-h|--help) cmd_help ;;
   list) cmd_list ;;
@@ -2363,3 +2418,4 @@ case "${1:-help}" in
   self-update) cmd_self_update ;;
   *) cmd_help; exit 1;;
 esac
+fi
