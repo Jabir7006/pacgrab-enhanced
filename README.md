@@ -100,7 +100,7 @@ pacgrab sync [name ...]   install recipe desktops+icons directly, no rebuild
 pacgrab refresh [name]    regenerate a recipe from its URL; no name = check + rebuild all outdated
 pacgrab pre-sync          check + rebuild outdated recipes into the repo db (no install, no sudo)
 pacgrab new <name> O/R    scaffold a recipe by hand from GitHub owner/repo
-pacgrab fix-conflicts     delete unowned files that would block pacgrab package installs
+pacgrab fix-conflicts [--yes] delete unowned /usr or /opt files blocking pacgrab installs
 pacgrab prune [--yes]     delete recipes for apps that are not installed
 pacgrab clean             delete build leftovers and partial downloads
 pacgrab repo              regenerate the local pacman repo database

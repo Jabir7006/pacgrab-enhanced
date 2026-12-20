@@ -240,20 +240,63 @@ _unowned_of() { # $@=existing paths -> print those pacman reports unowned
   printf '%s\n' "$out" | grep -oP '(?<=No package owns ).*'
 }
 
+# Only unowned files under /usr or /opt may ever be auto-removed: a crafted
+# package file list must never make pacgrab delete /etc, /home or /tmp paths.
+conflict_path_safe() {
+  local p="$1"
+  case "$p" in
+    /usr/*|/opt/*) ;;
+    *) return 1 ;;
+  esac
+  case "$p" in
+    *..*|*$'\n'*|*$'\r'*) return 1 ;;
+  esac
+  [ "${#p}" -gt 5 ] || return 1
+  return 0
+}
+
+# remove a path, using rm directly when already root (pacman wrapper) and
+# sudo otherwise
+rm_priv() {
+  if [ "$(id -u)" -eq 0 ]; then rm -f -- "$1"
+  else sudo rm -f -- "$1"; fi
+}
+
 # `pacgrab sync` installs desktops/icons directly, so unowned copies can sit on
 # disk; pacman -U then aborts with "exists in filesystem". Remove such files
-# (unowned == no package claims them) right before installing.
+# (unowned == no package claims them) right before installing, after showing
+# them and asking for confirmation (PACGRAB_ASSUME_YES=1 skips the prompt;
+# non-interactive callers never delete anything).
 purge_conflicts() { # $1=recipe dir
   local d="$1" p f
-  local p f
+  local -a victims=()
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      echo "  removing unowned file in the way: $f"
-      sudo rm -f "$f" || return 1
+      if ! conflict_path_safe "$f"; then
+        echo "  WARNING: refusing to remove unowned path outside /usr or /opt: $f" >&2
+        continue
+      fi
+      victims+=("$f")
     done < <(conflicts_of "$p")
   done < <(built_pkgs "$d")
+  [ ${#victims[@]} -gt 0 ] || return 0
+  if [ "${PACGRAB_ASSUME_YES:-0}" != 1 ]; then
+    echo "unowned files block installing this package:"
+    printf '  %s\n' "${victims[@]}"
+    if [ ! -t 0 ]; then
+      echo "  not a terminal - leaving them in place (run: pacgrab fix-conflicts)" >&2
+      return 0
+    fi
+    local ans=""
+    read -rp "remove these ${#victims[@]} unowned file(s)? [y/N] " ans || true
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "  skipped - pacman may report file conflicts"; return 0; }
+  fi
+  for f in "${victims[@]}"; do
+    echo "  removing unowned file in the way: $f"
+    rm_priv "$f" || return 1
+  done
   return 0
 }
 
@@ -841,10 +884,11 @@ cmd_setup() {
   # repositories required". $HOME defaults to 0700 (HOME_MODE), so that user
   # cannot even reach $BASE: `pacman -Sy` dies with "pacgrab.db failed to
   # download" while every check above, running as $USER, passes. Grant the
-  # download user traverse access along the path (ACL touches only that user;
-  # chmod o+x is the fallback) and make the served files world-readable -
-  # repo contents are public packages anyway. No DownloadUser line -> downloads
-  # run as the calling (root) user, nothing to do here.
+  # download user traverse access along the path (ACL touches only that user)
+  # and make the served files world-readable - repo contents are public
+  # packages anyway. Never fall back to chmod o+x: that would make $HOME
+  # traversable by every local user. No DownloadUser line -> downloads run as
+  # the calling (root) user, nothing to do here.
   local duser p mode f
   duser=$(awk -F= '/^[[:space:]]*DownloadUser[[:space:]]*=/ {gsub(/[ \t\r]/,"",$2); print $2; exit}' "$conf" 2>/dev/null)
   if [ -n "$duser" ]; then
@@ -856,11 +900,10 @@ cmd_setup() {
         if command -v setfacl >/dev/null 2>&1 && getent passwd "$duser" >/dev/null 2>&1 \
             && setfacl -m "u:$duser:x" "$p" 2>/dev/null; then
           echo "granted $duser traverse access to $p (pacman DownloadUser)"
-        elif chmod o+x "$p" 2>/dev/null; then
-          echo "chmod o+x $p (pacman DownloadUser=$duser must reach the repo)"
         else
-          echo "WARNING: $duser cannot reach $p - 'pacman -Sy' will fail for [$REPO_NAME]:" >&2
-          echo "         sudo setfacl -m u:$duser:x '$p'    (or: sudo chmod o+x '$p')" >&2
+          echo "WARNING: $duser cannot traverse $p - 'pacman -Sy' will fail for [$REPO_NAME]:" >&2
+          echo "         install acl (pacman -S acl), then: sudo setfacl -m u:$duser:x '$p'" >&2
+          echo "         (or deliberately and explicitly: sudo chmod o+x '$p')" >&2
         fi
       fi
       p=$(dirname "$p")
@@ -1898,20 +1941,54 @@ EOF
   fi
 }
 
-cmd_fix_conflicts() { # remove unowned files that any pacgrab package would install
-  local d removed=0 p f
+cmd_fix_conflicts() { # [--yes]: remove unowned files that any pacgrab package would install
+  local yes=0
+  case "${1:-}" in
+    --yes|-y) yes=1 ;;
+    '') ;;
+    *) die "usage: $0 fix-conflicts [--yes]" ;;
+  esac
+  local d p f removed=0 skipped=0 i
+  local -a victims=() owners=()
   for d in "$BASE"/*/; do
     [ -f "$d/PKGBUILD" ] || continue
     while IFS= read -r p; do
       [ -n "$p" ] || continue
       while IFS= read -r f; do
         [ -n "$f" ] || continue
-        echo "removing unowned conflict: $f  (would block $(basename "$p"))"
-        sudo rm -f "$f" && removed=$((removed+1))
+        if conflict_path_safe "$f"; then
+          victims+=("$f")
+          owners+=("$(basename "$p")")
+        else
+          echo "refusing to remove unowned path outside /usr or /opt: $f  (would block $(basename "$p"))" >&2
+          skipped=$((skipped+1))
+        fi
       done < <(conflicts_of "$p")
     done < <(built_pkgs "$d")
   done
-  echo "fix-conflicts: removed $removed orphaned file(s)."
+  if [ ${#victims[@]} -eq 0 ]; then
+    echo "fix-conflicts: removed 0 orphaned file(s)${skipped:+, $skipped refused}."
+    return 0
+  fi
+  if [ "$yes" -ne 1 ]; then
+    echo "unowned files that would block pacgrab package installs:"
+    for i in "${!victims[@]}"; do
+      printf '  %s  (would block %s)\n' "${victims[$i]}" "${owners[$i]}"
+    done
+    if [ ! -t 0 ]; then
+      echo "fix-conflicts: not a terminal - nothing removed (re-run with --yes)" >&2
+      return 0
+    fi
+    local ans=""
+    read -rp "remove these ${#victims[@]} unowned file(s)? [y/N] " ans || true
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "aborted"; return 0; }
+  fi
+  for i in "${!victims[@]}"; do
+    echo "removing unowned conflict: ${victims[$i]}  (would block ${owners[$i]})"
+    rm_priv "${victims[$i]}" && removed=$((removed+1))
+  done
+  echo "fix-conflicts: removed $removed orphaned file(s)${skipped:+, $skipped refused}."
+  return 0
 }
 
 cmd_prune() { # remove recipe dirs for packages that are not installed
@@ -2110,6 +2187,12 @@ cmd_sync() { # $@=names (default: all): install recipe desktops+icons directly, 
     if [[ "$icon" == /* ]]; then
       [ -f "$icon" ] || echo "$name: WARNING $icon missing on disk (payload not installed?)"
     elif [ -n "$icon" ] && [ -z "$iconfile" ]; then
+        # Icon= is untrusted desktop-file text and goes into a sudo install
+        # path: accept plain theme names only (no slashes / dot-dot)
+        if ! [[ "$icon" =~ ^[A-Za-z0-9@._+-]+$ ]] || [[ "$icon" == .* ]] || [[ "$icon" == -* ]]; then
+          echo "$name: WARNING unsafe Icon= value '$icon' - skipped"
+          continue
+        fi
         # if the package ships this icon, only a build may install it
         # (this is the rare path - build the package's full file list here,
         # not once per recipe on every run)
@@ -2121,16 +2204,18 @@ cmd_sync() { # $@=names (default: all): install recipe desktops+icons directly, 
         url=$(grep -oP '"icon\.(png|svg)::\K[^"]+' "$d/PKGBUILD" | head -1 || true)
         if [ -n "$url" ]; then
           ext="${url%%\?*}"; ext="${ext##*.}"
-          src="${TMPDIR:-/tmp}/pacgrab-icon-$icon.$ext"
+          # unpredictable temp file in world-writable /tmp (symlink attacks)
+          src=$(mktemp "${TMPDIR:-/tmp}/pacgrab-icon-XXXXXX") || { fail=1; continue; }
           echo "fetching icon for $icon..."
           if curl -fsSL -o "$src" "$url"; then
-            if [[ "$src" == *.svg ]]; then
+            if [[ "$ext" == svg ]]; then
               sudo install -Dm644 "$src" "/usr/share/icons/hicolor/scalable/apps/$icon.svg" || fail=1
             else
               sudo install -Dm644 "$src" "/usr/share/pixmaps/$icon.png" || fail=1
             fi
             rm -f "$src"
           else
+            rm -f "$src"
             echo "$name: WARNING icon download failed"; fail=1
           fi
         else
@@ -2376,7 +2461,7 @@ cmd_help() {
     "sync [name ...]|install recipe desktops+icons directly, no rebuild"
     "refresh [name]|regenerate a recipe from its URL; no name = check + rebuild all outdated"
     "pre-sync|check + rebuild outdated recipes into the repo db (used before pacman -Syu)"
-    "fix-conflicts|delete unowned files that would block pacgrab package installs"
+    "fix-conflicts [--yes]|delete unowned /usr or /opt files that would block pacgrab installs"
     "prune [--yes]|delete recipes for apps that are not installed"
     "check|show which GitHub packages have updates"
     "new <name> O/R|scaffold a recipe by hand from GitHub owner/repo"
