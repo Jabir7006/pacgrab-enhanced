@@ -190,16 +190,19 @@ or a direct download link:
 Two things worth calling out:
 
 - **GitHub asset picker** — when given a repo URL (`pacgrab https://github.com/owner/repo`),
-  pacgrab lists **every** release asset with its size and a short label, sorted
-  by recommendation for a low-end Arch Linux x86_64 machine, and marks the top
-  one `(recommended)`: native archives unpacked straight into place rank first
-  (`.tar.zst` > `.tar.gz`/`.tgz` > `.zip` > bare ELF > `.tar.xz`), then `.deb`
-  repacks, while `.AppImage` is penalised (FUSE mount + squashfs decompression
-  at every launch costs startup time and RAM); ARM/Windows/macOS/rpm/apk and
-  source/checksum files are listed at the bottom so nothing is hidden. Ties
-  prefer the smaller download. Enter picks the recommended asset, or type any
-  number to install that instead (`q` quits). Non-interactive runs (or
-  `PACGRAB_AUTO=1`) take the recommended asset automatically.
+  pacgrab lists the release assets that can actually be used on Arch Linux
+  x86_64, with size and a short label, sorted by recommendation for a low-end
+  machine, and marks the top one `(recommended)`: native archives unpacked
+  straight into place rank first (`.tar.zst` > `.tar.gz`/`.tgz` > `.zip` >
+  bare ELF > `.tar.xz`), then `.deb`, `.rpm`, and `.AppImage` is penalised
+  (FUSE mount + squashfs decompression at every launch costs startup time and
+  RAM). ARM/Windows/macOS, `.apk`/`.exe`/`.sh`, source snapshots and
+  checksum/signature files are hidden by default — pass `--all` (or
+  `PACGRAB_ALL=1`) to list every release asset anyway; if nothing usable is
+  found pacgrab shows everything with a warning. Ties prefer the smaller
+  download. Enter picks the recommended asset (`1`), or type any number to
+  install that instead (`q` quits). Non-interactive runs (or `PACGRAB_AUTO=1`)
+  take the first asset automatically.
 - **Sniffing** — a file with no recognized extension isn't rejected: if `bsdtar`
   can list it, it's treated as a tarball; if the first bytes are `\x7fELF`, it's
   installed as a single binary (this is how `sonora-bin` and other bare-binary

@@ -86,7 +86,7 @@ asset_score() {
     printf '1'; return
   fi
   if [[ "$n" =~ (^|[-_.])(arm|arm64|aarch64|darwin|macos|osx|windows|win32|win64)([-_.]|$) \
-       || "$n" =~ \.(exe|rpm|msi|apk|dmg|pkg|ipa|sh)$ ]]; then
+       || "$n" =~ \.(exe|msi|apk|dmg|pkg|ipa|sh|bat|cmd|ps1)$ ]]; then
     printf '5'; return
   fi
   case "$n" in
@@ -96,6 +96,7 @@ asset_score() {
     *.tar.bz2) base=250 ;;
     *.tar.xz) base=240 ;;
     *.deb) base=220 ;;
+    *.rpm) base=200 ;;
     *.appimage) base=100 ;;
     *.*) base=20 ;;
     *) base=260 ;; # no extension: pacgrab sniffs a bare ELF -> straight to /usr/bin
@@ -125,6 +126,7 @@ asset_label() { # $1=score $2=asset name $3=1 when it is the top recommendation
   case "$n" in
     *.appimage) printf '(AppImage - heavier runtime)' ;;
     *.deb) printf '(deb repack, native runtime)' ;;
+    *.rpm) printf '(rpm repack, low priority)' ;;
     *.tar.xz|*.tar.bz2) printf '(archive, slower extraction)' ;;
     *.tar.zst|*.tar.gz|*.tgz|*.zip)
       if [[ "$n" =~ (linux|x86_64|amd64|x64) ]]; then printf '(native archive, fast)'
@@ -1259,10 +1261,22 @@ cmd_uninstall_hooks() {
 # usage: install <url> [pkgname] [--no-build]
 cmd_add() {
   need curl; need bsdtar; need makepkg
-  local url="${1:-}" force_name="${2:-}" nobuild=0
-  [ -n "$url" ] || die "usage: $0 install <url> [pkgname] [--no-build]"
-  if [ "$force_name" = "--no-build" ]; then force_name=""; nobuild=1; fi
-  if [ "${3:-}" = "--no-build" ]; then nobuild=1; fi
+  local url="" force_name="" nobuild=0 show_all=0 a
+  for a in "$@"; do
+    case "$a" in
+      --no-build) nobuild=1 ;;
+      --all|-a) show_all=1 ;;
+      --) ;;
+      -*) die "unknown option: $a" ;;
+      *)
+        if [ -z "$url" ]; then url="$a"
+        elif [ -z "$force_name" ]; then force_name="$a"
+        else die "unexpected argument: $a"
+        fi ;;
+    esac
+  done
+  if [ "${PACGRAB_ALL:-0}" = 1 ]; then show_all=1; fi
+  [ -n "$url" ] || die "usage: $0 install [--all] [--no-build] <url> [pkgname]"
   # URLs are written into generated PKGBUILDs (double-quoted) and sed/grep
   # patterns; reject characters that could break out of either.
   case "$url" in
@@ -1332,21 +1346,36 @@ cmd_add() {
     mapfile -t order < <(for i in "${!an[@]}"; do
       printf '%s\t%s\t%s\n' "${asc[$i]}" "${as[$i]}" "$i"
     done | sort -k1,1nr -k2,2n -k3,3n | cut -f3)
-    echo "Available assets for $gh ($tag):" >&2
-    local pos=1 idx
+    # By default hide assets that cannot be used on Arch Linux x86_64
+    # (score < 40: ARM/Windows/macOS, .apk/.exe/.sh, source snapshots,
+    # checksums/signatures). --all shows every release asset.
+    local -a shown=()
+    local idx
     for idx in "${order[@]}"; do
-      if [ "$pos" -eq 1 ]; then
-        printf '  %2d) %-46s %9s  %s\n' "$pos" "${an[$idx]}" "$(human_size "${as[$idx]}")" "$(asset_label "${asc[$idx]}" "${an[$idx]}" 1)" >&2
+      if [ "$show_all" -eq 1 ] || [ "${asc[$idx]}" -ge 40 ]; then
+        shown+=("$idx")
+      fi
+    done
+    if [ ${#shown[@]} -eq 0 ]; then
+      echo "no compatible Arch Linux x86_64 asset found - showing all release assets (use --all to always see everything)" >&2
+      shown=("${order[@]}")
+    fi
+    echo "Available assets for $gh ($tag):" >&2
+    local pos=1 rec_idx="${shown[0]}" rec_ok=1
+    [ "${asc[$rec_idx]}" -ge 40 ] || rec_ok=0
+    for idx in "${shown[@]}"; do
+      if [ "$pos" -eq 1 ] && [ "$rec_ok" -eq 1 ]; then
+        printf '  %2d) %-46s %9s  %s\n' "$pos" "${an[$idx]}" "$(human_size "${as[$idx]}")" "(recommended)" >&2
       else
         printf '  %2d) %-46s %9s  %s\n' "$pos" "${an[$idx]}" "$(human_size "${as[$idx]}")" "$(asset_label "${asc[$idx]}" "${an[$idx]}")" >&2
       fi
       pos=$((pos+1))
     done
-    local rec_idx="${order[0]}"
-    local chosen_idx="$rec_idx" choice=""
+    local chosen_idx="$rec_idx" choice="" total="${#shown[@]}" def_note="Enter=1"
+    if [ "$rec_ok" -eq 1 ]; then def_note="Enter=1 recommended"; fi
     if [ "${PACGRAB_AUTO:-0}" != 1 ] && (exec </dev/tty) 2>/dev/null; then
       while true; do
-        printf 'Select asset [1-%d, Enter=1 recommended, q=quit]: ' "${#an[@]}" >&2
+        printf 'Select asset [1-%d, %s, q=quit]: ' "$total" "$def_note" >&2
         if ! read -r choice </dev/tty; then
           printf '\n' >&2; choice=1; break
         fi
@@ -1355,13 +1384,13 @@ cmd_add() {
           q|Q|quit) die "aborted: nothing installed" ;;
           *[!0-9]*) echo "invalid choice: $choice (enter a number)" >&2 ;;
           *)
-            if [ "$choice" -ge 1 ] && [ "$choice" -le "${#an[@]}" ]; then break; fi
-            echo "out of range: $choice" >&2 ;;
+            if [ "$choice" -ge 1 ] && [ "$choice" -le "$total" ]; then break; fi
+            echo "out of range: $choice (1-$total)" >&2 ;;
         esac
       done
-      chosen_idx="${order[$((choice - 1))]}"
+      chosen_idx="${shown[$((choice - 1))]}"
     else
-      echo "non-interactive: choosing recommended asset ${an[$rec_idx]}" >&2
+      echo "non-interactive: choosing asset ${an[$rec_idx]}" >&2
     fi
     aurl="${au[$chosen_idx]}"
     asset="${an[$chosen_idx]}"
@@ -2747,7 +2776,7 @@ cmd_help() {
   echo "pacgrab - paste a URL, get the app (~/pacgrab-enhanced)"
   echo
   local cmds=(
-    "<url>|install or update app from a link (GitHub release or direct download)"
+    "<url>|install or update app from a link (GitHub release or direct download; --all lists unsupported assets too)"
     "list|show managed packages and install status"
     "recipe [p ...]|look inside recipes: one line each, or print full PKGBUILD(s)"
     "build <name ...>|build and install one or more managed packages"
