@@ -40,6 +40,40 @@ sanitize_asset() {
   case "$s" in ''|.|..) s="asset" ;; esac
   printf '%s' "$s"
 }
+# path_tmpl_ver <path> <ver>: turn a release version inside an archive member
+# path into ${pkgver} so paths baked into package() survive future bumps.
+# Only whole version tokens are replaced (0.4.1 must not hit 0.4.10).
+path_tmpl_ver() {
+  local s="$1" v="$2" pv='${pkgver}' out="" pre post
+  [ -n "$v" ] || { printf '%s' "$s"; return 0; }
+  while :; do
+    case "$s" in *"$v"*) ;; *) out+="$s"; break ;; esac
+    pre="${s%%"$v"*}"; post="${s#*"$v"}"
+    if [[ "$pre" =~ [0-9]$ ]] || [[ "$post" =~ ^[0-9] ]]; then
+      out+="$pre$v"
+    else
+      out+="$pre$pv"
+    fi
+    s="$post"
+  done
+  printf '%s' "$out"
+}
+
+# dq_path_ver <path> <ver>: dq-escape an archive member path while keeping a
+# ${pkgver} placeholder live for makepkg (dq alone would escape the '$').
+dq_path_ver() {
+  local s prev rest out="" pv='${pkgver}'
+  s=$(path_tmpl_ver "$1" "$2")
+  while [[ "$s" == *"$pv"* ]]; do
+    rest="${s#*"$pv"}"
+    prev="${s%%"$pv"*}"
+    out+=$(dq "$prev")"$pv"
+    s="$rest"
+  done
+  out+=$(dq "$s")
+  printf '%s' "$out"
+}
+
 # single-quote-escape a list of values for a bash array in a PKGBUILD
 pkgsingle() { local s; for s in "$@"; do printf " '%s'" "${s//\'/\'\\\'\'}"; done; }
 
@@ -738,6 +772,8 @@ bump_url() {
     local esc_cur; esc_cur=$(printf '%s' "$curver" | sed 's/[][\.*^$]/\\&/g')
     sed -i "/^\(url\|pkgdesc\)=/s|$esc_cur|$newver|g" "$tmp" \
       || { rm -f "$tmp"; die "bump failed: cannot rewrite $d/PKGBUILD"; }
+    sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$newver|g" "$tmp" \
+      || { rm -f "$tmp"; die "bump failed: cannot rewrite $d/PKGBUILD"; }
     grep -q "^pkgver=$newver$" "$tmp" \
       || { rm -f "$tmp"; die "bump failed: pkgver not written to $d/PKGBUILD"; }
   else
@@ -783,6 +819,9 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
     local esc_cur; esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
     sed -i "s/^pkgver=.*/pkgver=$newver/; s/^pkgrel=.*/pkgrel=1/" "$d/PKGBUILD"
     sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$newver|g" "$d/PKGBUILD"
+    # archive paths inside package() carry the release version too (cd "$top",
+    # cp -a, install ...): rewrite them so the rebuild finds the new directory
+    sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$newver|g" "$d/PKGBUILD"
     grep -q "^pkgver=$newver$" "$d/PKGBUILD" || die "bump failed: pkgver not written to $d/PKGBUILD"
     refresh_sums "$d" || die "bump failed: could not refresh checksums in $d"
     return 0
@@ -815,6 +854,10 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
   # while pkgver moved on (refresh then regenerated the OLD release)
   local esc_cur; esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
   sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$latest|g" "$d/PKGBUILD"
+  # archive paths inside package() carry the release version too (cd "$top",
+  # cp -a, install ...): rewrite them so the rebuild finds the new directory
+  # instead of the previous release's extracted one.
+  sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$latest|g" "$d/PKGBUILD"
   # subshell so the leaked `cd` can't move the script's cwd, and so a failed
   # makepkg --geninteg is reported instead of leaving pkgver bumped with stale sums
   refresh_sums "$d" || die "bump failed: could not refresh checksums in $d"
@@ -2031,8 +2074,8 @@ cmd_add() {
         # '/', so a basename would only match top-level art; fall back to the
         # basename for icons that really sit at the root of the squashfs.
         local ipat_q ibase_q; ipat_q=$(dq "$ipat"); ibase_q=$(dq "$ibase")
-        iconinst="  ./\"$asset\" --appimage-extract \"$ipat_q\" >/dev/null 2>&1 || true
-  [ -f \"squashfs-root/$ipat_q\" ] || .\"$asset\" --appimage-extract \"$ibase_q\" >/dev/null 2>&1 || true
+        iconinst="  ./\"\$_asset\" --appimage-extract \"$ipat_q\" >/dev/null 2>&1 || true
+  [ -f \"squashfs-root/$ipat_q\" ] || ./\$_asset --appimage-extract \"$ibase_q\" >/dev/null 2>&1 || true
   install -Dm644 \"squashfs-root/$ipat_q\" \"\$pkgdir/$idest\" 2>/dev/null || install -Dm644 \"squashfs-root/$ibase_q\" \"\$pkgdir/$idest\" 2>/dev/null || true
   sed -i \"s|^Icon=.*|Icon=$binname|\" \"\$pkgdir/usr/share/applications/$binname.desktop\" 2>/dev/null || true"
         echo "icon: $icon_rel -> $idest"
@@ -2053,7 +2096,7 @@ cmd_add() {
   fi
   # .desktop handling (except deb/appimage which do their own)
   local desk_install="" icon_full_q desk_src_q
-  icon_full_q=$(dq "$icon_full")
+  icon_full_q=$(dq_path_ver "$icon_full" "$ver")
   if [[ "$kind" != deb && "$kind" != appimage && "$kind" != cursortheme && "$kind" != pacpkg ]]; then
     local icon_entry="$binname"
     if [ -n "$icon_rel" ]; then
@@ -2065,7 +2108,7 @@ cmd_add() {
     if [[ "$kind" != singlebin && "$kind" != rawbin && "$kind" != deb && "$kind" != appimage ]]; then
       desk_src="${topdesk##*/}"
     fi
-    desk_src_q=$(dq "$desk_src")
+    desk_src_q=$(dq_path_ver "$desk_src" "$ver")
     if [[ "$kind" == singlebin && -n "$icon_full" ]]; then
       local isize; isize=$(printf '%s' "$icon_full" | grep -oP '\d+x\d+' | head -1 || true)
       if [ -z "$isize" ]; then
@@ -2131,8 +2174,10 @@ EOF
   # Paths below come from archive member names / URLs (untrusted): escape
   # them for double-quoted shell strings in the generated PKGBUILD.
   local top_q usrroot_q binpath_q binpath_or_q
-  top_q=$(dq "$top"); usrroot_q=$(dq "$usrroot"); binpath_q=$(dq "$binpath")
-  binpath_or_q=$(dq "${binpath:-$binname}")
+  top_q=$(dq_path_ver "$top" "$ver")
+  usrroot_q=$(dq_path_ver "$usrroot" "$ver")
+  binpath_q=$(dq_path_ver "$binpath" "$ver")
+  binpath_or_q=$(dq_path_ver "${binpath:-$binname}" "$ver")
 
   case "$kind" in
     usrtree) # archive carries a finished usr/ hierarchy -> copy it verbatim
@@ -2248,16 +2293,17 @@ options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl_q"
-source=("$asset::$srcurl"$iconsrc)
+_asset="${atmpl:-$asset}"
+source=("\$_asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
 package() {
-  install -Dm755 "$asset" "\$pkgdir/opt/$name/$binname.AppImage"
+  install -Dm755 "\$_asset" "\$pkgdir/opt/$name/$binname.AppImage"
   # usr/bin does not exist yet: install -D only creates the /opt parents, so
   # a bare ln -s here dies with "No such file or directory"
   install -d "\$pkgdir/usr/bin"
   ln -s "/opt/$name/$binname.AppImage" "\$pkgdir/usr/bin/$binname"
-  ./"$asset" --appimage-extract '*.desktop' >/dev/null 2>&1 || true
+  ./\$_asset --appimage-extract '*.desktop' >/dev/null 2>&1 || true
   install -Dm644 squashfs-root/*.desktop "\$pkgdir/usr/share/applications/$binname.desktop" 2>/dev/null || true
   sed -i "s|^Exec=.*|Exec=/usr/bin/$binname|" "\$pkgdir/usr/share/applications/$binname.desktop" 2>/dev/null || true
 $iconinst
@@ -2399,11 +2445,12 @@ options=('!strip' '!debug')
 COMPRESSZST=(zstd -c -T0 -1 -)
 _github="$gh"
 _pacgrab_url="$aurl_q"
-source=("$asset::$srcurl"$iconsrc)
+_asset="${atmpl:-$asset}"
+source=("\$_asset::$srcurl"$iconsrc)
 sha256sums=('$sum'$iconsum)
 
 package() {
-  install -Dm755 "$asset" "\$pkgdir/usr/bin/$binname"
+  install -Dm755 "\$_asset" "\$pkgdir/usr/bin/$binname"
 $desk_install
 $iconinst
 }
