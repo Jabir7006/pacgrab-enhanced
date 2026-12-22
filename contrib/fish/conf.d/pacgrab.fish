@@ -31,9 +31,12 @@ end
 function __pacgrab_pre_sync --description 'run pacgrab pre-sync (build-only repo refresh)'
     set -l code $PACGRAB_CODE
     if test -z "$code"
-        set code @PACGRAB_CODE@
+        set code '@PACGRAB_CODE@'
     end
-    if test "$code" = '@PACGRAB_CODE@'
+    # '@*' (unrendered template) or a moved checkout -> XDG default. Never
+    # compare against '@PACGRAB_CODE@': install-hooks substitutes it here,
+    # making the check always true and silently skipping pre-sync.
+    if string match -q -- '@*' "$code"; or not test -x "$code/pacgrab"
         set code $HOME/.local/share/pacgrab-code
     end
     set -l base $PACGRAB_BASE
@@ -41,9 +44,9 @@ function __pacgrab_pre_sync --description 'run pacgrab pre-sync (build-only repo
         set base $AUR_LOCAL
     end
     if test -z "$base"
-        set base @PACGRAB_BASE@
+        set base '@PACGRAB_BASE@'
     end
-    if test "$base" = '@PACGRAB_BASE@'
+    if string match -q -- '@*' "$base"
         set base $HOME/.local/share/pacgrab
     end
     if test -x "$code/pacgrab"

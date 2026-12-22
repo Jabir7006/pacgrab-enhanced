@@ -30,13 +30,17 @@ resolve_user_paths() {
   R_USER_HOME=$(getent passwd "$user" | cut -d: -f6)
   [ -n "$R_USER_HOME" ] || return 1
   R_CODE="$PACGRAB_CODE"
-  if [ -z "$R_CODE" ] || [ "$R_CODE" = "@PACGRAB_CODE@" ]; then
+  # "" or a leading "@" means the template was not rendered by install-hooks;
+  # also fall back when a baked checkout was moved/removed. Never compare
+  # against the @PACGRAB_CODE@ token itself: install-hooks substitutes it in
+  # this very line, which made the test always true and silently skipped
+  # pre-sync.
+  case "$R_CODE" in ""|@*) R_CODE="" ;; esac
+  if [ -z "$R_CODE" ] || [ ! -x "$R_CODE/pacgrab" ]; then
     R_CODE="$R_USER_HOME/.local/share/pacgrab-code"
   fi
   R_BASE="$PACGRAB_BASE"
-  if [ -z "$R_BASE" ] || [ "$R_BASE" = "@PACGRAB_BASE@" ]; then
-    R_BASE="$R_USER_HOME/.local/share/pacgrab"
-  fi
+  case "$R_BASE" in ""|@*) R_BASE="$R_USER_HOME/.local/share/pacgrab" ;; esac
   return 0
 }
 
