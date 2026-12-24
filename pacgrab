@@ -711,6 +711,45 @@ refresh_sums() {
   fi
 }
 
+# apply_bumped_pkgbuild <dir> <tmpfile>: install a rewritten PKGBUILD only when
+# refresh_sums succeeds, otherwise restore the original PKGBUILD + .SRCINFO.
+# The old code sed'ed PKGBUILD in place and then refreshed checksums; an
+# interrupted source download left pkgver bumped with the PREVIOUS release's
+# sha256sums (and no new package), and every later pre-sync reported "already
+# latest" forever while the repo db stayed on an older build.
+apply_bumped_pkgbuild() {
+  local d="$1" tmp="$2" bak="$1/.PKGBUILD.prev" sbak="$1/.SRCINFO.prev" had_si=0
+  cp -p "$d/PKGBUILD" "$bak" || { rm -f "$tmp"; return 1; }
+  if [ -f "$d/.SRCINFO" ]; then cp -p "$d/.SRCINFO" "$sbak" && had_si=1; fi
+  if ! mv -f "$tmp" "$d/PKGBUILD"; then rm -f "$tmp" "$bak" "$sbak"; return 1; fi
+  if refresh_sums "$d"; then
+    rm -f "$bak" "$sbak"
+    return 0
+  fi
+  mv -f "$bak" "$d/PKGBUILD"
+  if [ "$had_si" -eq 1 ]; then mv -f "$sbak" "$d/.SRCINFO"; else rm -f "$d/.SRCINFO" "$sbak"; fi
+  return 1
+}
+
+# recipe_has_current_pkg <recipe dir>: true when a valid built package exists
+# for every package the recipe produces at its current pkgver-pkgrel. Lets
+# update/pre-sync tell "recipe bumped AND built" from "recipe says latest but
+# the build failed or was interrupted" instead of trusting pkgver alone.
+recipe_has_current_pkg() {
+  local d="$1" info pv pns p f found
+  info=$(pkg_info "$d"); [ "$info" != "? ?" ] || return 1
+  pv=${info##* }; pns=${info% *}
+  for p in $pns; do
+    found=0
+    for f in "$d/$p-$pv"-*.pkg.tar.* "$PKGDEST_DIR/$p-$pv"-*.pkg.tar.* "$BASE/$p-$pv"-*.pkg.tar.*; do
+      [ -s "$f" ] || continue
+      if bsdtar -tf "$f" .PKGINFO >/dev/null 2>&1; then found=1; break; fi
+    done
+    [ "$found" -eq 1 ] || return 1
+  done
+  return 0
+}
+
 # bump_url <dir> <name> <new-url>: the "give pacgrab the new link" bump for
 # pinned/generic recipes. Their URLs carry per-release bits (build ids, hashes)
 # that a version sed cannot derive, so swap the whole link instead, take pkgver
@@ -787,8 +826,7 @@ bump_url() {
     fi
     die "bump failed: old URL not found in $d/PKGBUILD - edit it manually"
   }
-  mv -f "$tmp" "$d/PKGBUILD"
-  refresh_sums "$d" || die "bump failed: could not refresh checksums in $d"
+  apply_bumped_pkgbuild "$d" "$tmp" || die "bump failed: could not refresh checksums in $d"
   echo "next: pacgrab build $name"
 }
 
@@ -816,14 +854,16 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
     # _pacgrab_url/pkgdesc and digits INSIDE sha256sums, and an unescaped '.' in
     # the pattern matched any character. URL-ish lines are swapped on purpose
     # (pinned links carry the version in their path).
-    local esc_cur; esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
-    sed -i "s/^pkgver=.*/pkgver=$newver/; s/^pkgrel=.*/pkgrel=1/" "$d/PKGBUILD"
-    sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$newver|g" "$d/PKGBUILD"
+    local esc_cur tmp="$d/.PKGBUILD.bump"
+    esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
+    cp -p "$d/PKGBUILD" "$tmp" || die "bump failed: cannot write $tmp"
+    sed -i "s/^pkgver=.*/pkgver=$newver/; s/^pkgrel=.*/pkgrel=1/" "$tmp"
+    sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$newver|g" "$tmp"
     # archive paths inside package() carry the release version too (cd "$top",
     # cp -a, install ...): rewrite them so the rebuild finds the new directory
-    sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$newver|g" "$d/PKGBUILD"
-    grep -q "^pkgver=$newver$" "$d/PKGBUILD" || die "bump failed: pkgver not written to $d/PKGBUILD"
-    refresh_sums "$d" || die "bump failed: could not refresh checksums in $d"
+    sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$newver|g" "$tmp"
+    grep -q "^pkgver=$newver$" "$tmp" || { rm -f "$tmp"; die "bump failed: pkgver not written to $d/PKGBUILD"; }
+    apply_bumped_pkgbuild "$d" "$tmp" || die "bump failed: could not refresh checksums in $d"
     return 0
   fi
   [ $# -eq 1 ] || die "usage: $0 bump <pkgname> [new-version | new-url]"
@@ -848,19 +888,20 @@ cmd_bump() { # bump <pkg> [new-version|new-url]: github via API, explicit versio
     die "automatic bump skipped for $1: tag '$rtag' does not fit the URL template - update manually: pacgrab <new-url>"
   fi
   echo "$1: $current -> $latest"
-  sed -i "s/^pkgver=.*/pkgver=$latest/; s/^pkgrel=.*/pkgrel=1/" "$d/PKGBUILD"
+  local esc_cur tmp="$d/.PKGBUILD.bump"
+  esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
+  cp -p "$d/PKGBUILD" "$tmp" || die "bump failed: cannot write $tmp"
+  sed -i "s/^pkgver=.*/pkgver=$latest/; s/^pkgrel=.*/pkgrel=1/" "$tmp"
   # same URL-ish swap as the explicit-version path: _pacgrab_url/source carry
   # the version in their path, and skipping it left them on the previous tag
   # while pkgver moved on (refresh then regenerated the OLD release)
-  local esc_cur; esc_cur=$(printf '%s' "$current" | sed 's/[][\.*^$]/\\&/g')
-  sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$latest|g" "$d/PKGBUILD"
+  sed -i "/^\(source\|_pacgrab_url\|url\|pkgdesc\)=/s|$esc_cur|$latest|g" "$tmp"
   # archive paths inside package() carry the release version too (cd "$top",
   # cp -a, install ...): rewrite them so the rebuild finds the new directory
   # instead of the previous release's extracted one.
-  sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$latest|g" "$d/PKGBUILD"
-  # subshell so the leaked `cd` can't move the script's cwd, and so a failed
-  # makepkg --geninteg is reported instead of leaving pkgver bumped with stale sums
-  refresh_sums "$d" || die "bump failed: could not refresh checksums in $d"
+  sed -i "/^[[:space:]]*\(cd \|cp -a \|install \|\.\/\)/s|$esc_cur|$latest|g" "$tmp"
+  grep -q "^pkgver=$latest$" "$tmp" || { rm -f "$tmp"; die "bump failed: pkgver not written to $d/PKGBUILD"; }
+  apply_bumped_pkgbuild "$d" "$tmp" || die "bump failed: could not refresh checksums in $d"
 }
 
 norm_ver() { printf '%s' "$1" | grep -oP '^\d+(\.\d+){0,3}' | awk -F. '{printf "%d.%d.%d", $1, $2+0, $3+0}'; }
@@ -912,8 +953,10 @@ check_one() {
     latest=$(printf '%s' "$latest" | tr -cd 'A-Za-z0-9._+')
     if [ -n "$latest" ] && [ "$latest" != "$current" ]; then
       echo "$name: $current -> $latest ($gh)"
-    else
+    elif recipe_has_current_pkg "$d"; then
       echo "$name: up to date ($current)"
+    else
+      echo "$name: recipe at $current (latest) but no valid built package - run: pacgrab pre-sync"
     fi
     return 0
   fi
@@ -2879,8 +2922,12 @@ cmd_update() { # update <pkg>: github via API; floating direct URLs via re-resol
       || die "$1: refresh left an unreadable PKGBUILD - run: $0 refresh $1"
     if [ "$before" != "$after" ]; then
       echo "$1: $before -> $after"; cmd_build "$1"
-    else
+    elif recipe_has_current_pkg "$d"; then
       echo "$1 already latest ($before)"
+    else
+      echo "$1: recipe already at $before but no valid built package - rebuilding"
+      refresh_sums "$d" || { echo "$1: checksum refresh failed"; return 1; }
+      cmd_build "$1"
     fi
     return 0
   fi
@@ -2891,8 +2938,16 @@ cmd_update() { # update <pkg>: github via API; floating direct URLs via re-resol
     || die "$1: bump left an unreadable PKGBUILD"
   if [ "$before" != "$after" ]; then
     cmd_build "$1"
-  else
+  elif recipe_has_current_pkg "$d"; then
     echo "$1 already latest ($before)"
+  else
+    # A bump can be interrupted after pkgver moved (download/checksum or build
+    # failed): pkgver already equals the latest tag, so without this check
+    # every later run printed "already latest" and the repo db stayed on the
+    # previous version forever (pacman kept offering that old build).
+    echo "$1: recipe already at $before but no valid built package - rebuilding"
+    refresh_sums "$d" || { echo "$1: checksum refresh failed"; return 1; }
+    cmd_build "$1"
   fi
 }
 
